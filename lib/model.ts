@@ -1,4 +1,4 @@
-// Token Radar model "radar-6": one sealed snapshot in, one ranked board out.
+// Token Radar model "radar-7": one sealed snapshot in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling),
 // every other rankable pre-token protocol below the floor, and the pre-token protocols
@@ -58,6 +58,33 @@
 //                  neighbouring cutoffs (2024-07-01) improve too, while
 //                  2023-07-01 and 2025-01-01 do not, so the effect is a genuine
 //                  regime change, not a cherry-picked date.
+//                  radar-7 adds three more hazard refinements, each tested
+//                  held-out on the same splits and on fresh-seed and
+//                  untouched-seed 5-fold CV (see Validation):
+//                    (a) a within-category relative-TVL term: log-TVL minus
+//                        the median log-TVL of the protocol's own category
+//                        (medians from the same rows the hazard is fitted
+//                        on). Absolute size and relative size pull in opposite
+//                        directions — a big fish in a small pond launches
+//                        faster (beta about -1.26), while a high category
+//                        median slows the clock — so splitting them beats
+//                        absolute log-TVL alone.
+//                    (b) rare-category pooling: categories with fewer than 5
+//                        protocols in the fit share one pooled dummy instead
+//                        of one noisy dummy each (53 raw dummies become 23
+//                        levels). The reference stays the most common
+//                        category.
+//                    (c) a split ridge: the four continuous coefficients
+//                        (log-TVL, change, cohort, relative TVL) use lambda
+//                        0.1, the category dummies keep lambda 0.5.
+//                  Together they improve held-out Brier to 0.194 / 0.215
+//                  (v5: 0.197 / 0.220) and AUC to 0.770 / 0.731
+//                  (v5: 0.765 / 0.721) on both parity splits, and 3-seed,
+//                  fresh-seed and untouched-seed 5-fold CV alike, winning
+//                  12/15 folds on Brier and 12/15 on AUC (22/30 and 21/30
+//                  on untouched seeds). The size curve is unchanged: every
+//                  new size candidate was tested and rejected, including on
+//                  fresh-seed CV, so the curve stays at log-RMSE 2.07 / 2.08.
 //   farm plan    = a 3-by-3 capital/gas matrix ($1k/$10k/$100k by 15/35/80
 //                  gwei) with a risk discount that fades with age. The row
 //                  verdict comes from the best cell; the board's net-per-hour
@@ -109,7 +136,8 @@ export interface ModelConstants {
   slope_prior: number;
   slope_prior_tau: number;
   hinge_weight: number;
-  aft_ridge_lambda: number;
+  aft_ridge_lambda_base: number;
+  aft_ridge_lambda_cat: number;
   farm_risk_theta: number;
   farm_overhead: number;
   gas_usd_per_tx_per_gwei: number;
@@ -128,14 +156,15 @@ export const MODEL: ModelConstants = {
   slope_prior: 0.5,
   slope_prior_tau: 0.15,
   hinge_weight: 0.5,
-  aft_ridge_lambda: 0.5,
+  aft_ridge_lambda_base: 0.1,
+  aft_ridge_lambda_cat: 0.5,
   farm_risk_theta: 2.0,
   farm_overhead: 1.15,
   gas_usd_per_tx_per_gwei: 0.375,
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-6';
+export const MODEL_VERSION = 'radar-7';
 
 /** Listing-cohort boundary for the AFT hazard: protocols listed on or after
  *  this date get the cohort term. A calendar boundary, not a fitted threshold. */
@@ -695,23 +724,43 @@ export interface HazardRow {
 }
 
 /** The fitted multi-covariate AFT hazard: Weibull shape and log-scale, plus the
- *  covariate coefficients. The scale of protocol i is exp(a + x_i . beta). */
+ *  covariate coefficients. The scale of protocol i is exp(a + x_i . beta).
+ *  `beta_rel_tvl` is the within-category relative-TVL coefficient: the row's
+ *  log-TVL minus the median log-TVL of its (pooled) category, medians taken
+ *  from the same rows the hazard is fitted on and stored here so scoring a
+ *  new row uses the fit's own medians. Categories with fewer than
+ *  `pooled_min_n` protocols in the fit share the `pooled_category` dummy;
+ *  `kept_categories` lists the categories that keep their own dummy. */
 export interface AftHazardFit {
   shape_k: number;
   log_tau0: number;
   beta_logtvl: number;
   beta_change: number;
   beta_cohort: number;
+  beta_rel_tvl: number;
   cohort_cutoff: string;
   beta_category: Record<string, number>;
   reference_category: string;
+  kept_categories: string[];
+  pooled_category: string;
+  pooled_min_n: number;
+  logtvl_median_by_category: Record<string, number>;
+  logtvl_median_global: number;
   logtvl_mean: number;
   logtvl_sd: number;
-  ridge_lambda: number;
+  ridge_lambda_base: number;
+  ridge_lambda_cat: number;
   horizon_days: number;
   n: number;
   events: number;
 }
+
+/** Minimum protocols a category needs in the hazard fit to keep its own dummy;
+ *  rarer categories share one pooled dummy. */
+export const POOLED_MIN_N = 5;
+
+/** The dummy name shared by the pooled rare categories. */
+export const POOLED_CATEGORY = '__OTHER__';
 
 /** The launch-timing rows of a snapshot, in protocol order, for protocols with a known age. */
 export function hazardRows(snapshot: Snapshot): HazardRow[] {
@@ -731,38 +780,68 @@ export function hazardRows(snapshot: Snapshot): HazardRow[] {
   return out;
 }
 
-/** The design row of one hazard row under a fitted AFT model (without the intercept). */
+/** The (pooled) category a protocol's category maps to under a fitted AFT model. */
+function mappedCategory(category: string, fit: AftHazardFit): string {
+  if (category === fit.reference_category) return category;
+  if (fit.kept_categories.includes(category)) return category;
+  return fit.pooled_category;
+}
+
+/** The true median (average of the two middle values for even counts), matching
+ *  the validation harness; the older `median` above takes the upper middle. */
+function medianTrue(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** The design row of one hazard row under a fitted AFT model (without the intercept):
+ *  [standardised log-TVL, change, cohort, relative log-TVL, category dummies].
+ *  Relative log-TVL is the row's log-TVL minus the median log-TVL of its
+ *  (pooled) category, from the fit's own medians. */
 function aftFeatures(row: HazardRow, fit: AftHazardFit): number[] {
-  const z = [(row.logTvl - fit.logtvl_mean) / fit.logtvl_sd, row.change, row.cohort];
-  for (const level of Object.keys(fit.beta_category)) z.push(row.category === level ? 1 : 0);
+  const mapped = mappedCategory(row.category, fit);
+  const med = fit.logtvl_median_by_category[mapped] ?? fit.logtvl_median_global;
+  const z = [
+    (row.logTvl - fit.logtvl_mean) / fit.logtvl_sd,
+    row.change,
+    row.cohort,
+    row.logTvl - med,
+  ];
+  for (const level of Object.keys(fit.beta_category)) z.push(mapped === level ? 1 : 0);
   return z;
 }
 
-/** Negative log-likelihood of the AFT model on current-status launch data, plus the
- *  ridge penalty on every coefficient. `params` is [log k, a, beta...]. */
+/** Negative log-likelihood of the AFT model on current-status launch data, plus
+ *  the split ridge penalty: `lamBase` on the first `nBase` coefficients,
+ *  `lamCat` on the category dummies. `params` is [log k, a, beta...]. */
 function aftNll(
   params: number[],
-  rows: HazardRow[],
-  levels: string[],
-  logtvlMean: number,
-  logtvlSd: number,
-  lambda: number,
+  feats: number[][],
+  ages: number[],
+  events: number[],
+  lamBase: number,
+  lamCat: number,
+  nBase: number,
 ): number {
   const k = Math.exp(params[0]!);
   const a = params[1]!;
   const beta = params.slice(2);
-  let total = lambda * beta.reduce((s, b) => s + b * b, 0);
-  for (const r of rows) {
-    let eta = a + beta[0]! * ((r.logTvl - logtvlMean) / logtvlSd) + beta[1]! * r.change + beta[2]! * r.cohort;
-    for (let j = 0; j < levels.length; j++) if (r.category === levels[j]) eta += beta[3 + j]!;
-    const x = Math.pow(Math.max(0, r.age) / Math.exp(eta), k);
+  let total = 0;
+  for (let j = 0; j < nBase; j++) total += lamBase * beta[j]! * beta[j]!;
+  for (let j = nBase; j < beta.length; j++) total += lamCat * beta[j]! * beta[j]!;
+  for (let i = 0; i < feats.length; i++) {
+    let eta = a;
+    const f = feats[i]!;
+    for (let j = 0; j < beta.length; j++) eta += beta[j]! * f[j]!;
+    const x = Math.pow(Math.max(0, ages[i]!) / Math.exp(eta), k);
     if (x > 700) {
-      if (r.event === 1) return 1e18;
+      if (events[i] === 1) return 1e18;
       total += x;
       continue;
     }
     const s = Math.exp(-x);
-    if (r.event === 1) {
+    if (events[i] === 1) {
       const q = 1 - s;
       if (q <= 1e-12) return 1e18;
       total -= Math.log(q);
@@ -774,7 +853,11 @@ function aftNll(
 }
 
 /** Fit the multi-covariate AFT hazard by deterministic coordinate descent from the
- *  age-only Weibull fit. No randomness anywhere: fixed order, fixed step sizes. */
+ *  age-only Weibull fit. No randomness anywhere: fixed order, fixed step sizes.
+ *  The design is [standardised log-TVL, change, cohort, relative log-TVL,
+ *  category dummies]; rare categories (fewer than POOLED_MIN_N rows) share one
+ *  pooled dummy, and the category medians behind the relative term come from
+ *  these rows only, so a held-out split never leaks test rows into the fit. */
 export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): AftHazardFit {
   const counts = new Map<string, number>();
   for (const r of rows) counts.set(r.category, (counts.get(r.category) ?? 0) + 1);
@@ -787,16 +870,47 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
       reference = r.category;
     }
   }
-  const levels = [...counts.keys()].filter((c) => c !== reference);
+  const kept = [...counts.keys()]
+    .filter((c) => c !== reference && counts.get(c)! >= POOLED_MIN_N)
+    .sort();
+  const hasRare = [...counts.keys()].some((c) => c !== reference && counts.get(c)! < POOLED_MIN_N);
+  const levels = [...kept];
+  if (hasRare) levels.push(POOLED_CATEGORY);
+  const mapCat = (c: string): string => {
+    if (c === reference) return c;
+    if (kept.includes(c)) return c;
+    return POOLED_CATEGORY;
+  };
+  const byCat = new Map<string, number[]>();
+  for (const r of rows) {
+    const key = mapCat(r.category);
+    const list = byCat.get(key) ?? [];
+    list.push(r.logTvl);
+    byCat.set(key, list);
+  }
+  const medians: Record<string, number> = {};
+  for (const [key, values] of byCat) medians[key] = medianTrue(values);
+  const globalMedian = medianTrue(rows.map((r) => r.logTvl));
   const logtvlMean = rows.reduce((s, r) => s + r.logTvl, 0) / rows.length;
   const logtvlSd =
     Math.sqrt(rows.reduce((s, r) => s + (r.logTvl - logtvlMean) * (r.logTvl - logtvlMean), 0) / rows.length) || 1;
+  const nBase = 4;
+  const feats = rows.map((r) => {
+    const mapped = mapCat(r.category);
+    const med = medians[mapped] ?? globalMedian;
+    const z = [(r.logTvl - logtvlMean) / logtvlSd, r.change, r.cohort, r.logTvl - med];
+    for (const level of levels) z.push(mapped === level ? 1 : 0);
+    return z;
+  });
+  const ages = rows.map((r) => r.age);
+  const events = rows.map((r) => r.event);
   const data = rows.map((r) => ({ age: r.age, event: r.event }));
   const base = fitHazard(data, model);
   const params = [Math.log(base.shape_k), Math.log(base.scale_tau_days)];
-  for (let j = 0; j < 3 + levels.length; j++) params.push(0);
-  const lambda = model.aft_ridge_lambda;
-  let best = aftNll(params, rows, levels, logtvlMean, logtvlSd, lambda);
+  for (let j = 0; j < nBase + levels.length; j++) params.push(0);
+  const lamBase = model.aft_ridge_lambda_base;
+  const lamCat = model.aft_ridge_lambda_cat;
+  let best = aftNll(params, feats, ages, events, lamBase, lamCat, nBase);
   const stepFor = (j: number): number[] => (j === 0 ? [0.05, 0.02] : [0.1, 0.05]);
   for (let round = 0; round < 200; round++) {
     let improved = false;
@@ -805,7 +919,7 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
         for (const dir of [1, -1]) {
           const trial = [...params];
           trial[j]! += dir * step;
-          const v = aftNll(trial, rows, levels, logtvlMean, logtvlSd, lambda);
+          const v = aftNll(trial, feats, ages, events, lamBase, lamCat, nBase);
           if (v < best - 1e-9) {
             best = v;
             params.splice(0, params.length, ...trial);
@@ -817,19 +931,26 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
     if (!improved) break;
   }
   const betaCategory: Record<string, number> = {};
-  for (let j = 0; j < levels.length; j++) betaCategory[levels[j]!] = params[5 + j]!;
+  for (let j = 0; j < levels.length; j++) betaCategory[levels[j]!] = params[2 + nBase + j]!;
   return {
     shape_k: Math.exp(params[0]!),
     log_tau0: params[1]!,
     beta_logtvl: params[2]!,
     beta_change: params[3]!,
     beta_cohort: params[4]!,
+    beta_rel_tvl: params[5]!,
     cohort_cutoff: COHORT_CUTOFF,
     beta_category: betaCategory,
     reference_category: reference,
+    kept_categories: kept,
+    pooled_category: POOLED_CATEGORY,
+    pooled_min_n: POOLED_MIN_N,
+    logtvl_median_by_category: medians,
+    logtvl_median_global: globalMedian,
     logtvl_mean: logtvlMean,
     logtvl_sd: logtvlSd,
-    ridge_lambda: lambda,
+    ridge_lambda_base: lamBase,
+    ridge_lambda_cat: lamCat,
     horizon_days: model.hazard_horizon_days,
     n: rows.length,
     events: rows.reduce((s, r) => s + r.event, 0),
@@ -839,7 +960,7 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
 /** AFT survival at age t for one protocol. */
 function aftSurvival(t: number, row: HazardRow, fit: AftHazardFit): number {
   const z = aftFeatures(row, fit);
-  const beta = [fit.beta_logtvl, fit.beta_change, fit.beta_cohort, ...Object.values(fit.beta_category)];
+  const beta = [fit.beta_logtvl, fit.beta_change, fit.beta_cohort, fit.beta_rel_tvl, ...Object.values(fit.beta_category)];
   let eta = fit.log_tau0;
   for (let j = 0; j < z.length; j++) eta += beta[j]! * z[j]!;
   return Math.exp(-Math.pow(Math.max(0, t) / Math.exp(eta), fit.shape_k));
