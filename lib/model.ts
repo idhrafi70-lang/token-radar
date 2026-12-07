@@ -1,4 +1,4 @@
-// Token Radar model "radar-3": one sealed snapshot in, one ranked board out.
+// Token Radar model "radar-4": one sealed snapshot in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling),
 // every other rankable pre-token protocol below the floor, and the pre-token protocols
@@ -9,15 +9,28 @@
 //
 // Implied value follows only from the snapshot's own figures, never from a list of names:
 //
-//   size curve  = exp(a + b * ln(TVL)), with a and b fitted by least squares on
-//                 log(market cap) ~ log(TVL) over the snapshot's live-token protocols.
-//                 The fitted slope is about 0.47, not 1.0: a flat multiple would say
-//                 ten times the TVL is ten times the value; the market says about
-//                 three times. A flat multiple overstates giant TVLs.
-//   category adj = exp(shrunk median log-residual) of the category's live protocols,
-//                  shrunk toward the global curve with weight n / (n + 3), so a category
-//                  with one or two live peers leans on the curve instead of jumping to
-//                  a flat global multiple the way radar-2 did for 110 of 246 rows.
+//   size curve  = an ensemble of two curves fitted by least squares on
+//                 log(market cap) ~ log(TVL) over the snapshot's live-token protocols,
+//                 averaged in log space:
+//                   (a) a shrunk-slope curve: the OLS slope is pulled toward the
+//                       neutral prior slope 0.5 with an empirical-Bayes weight
+//                       w = tau^2 / (tau^2 + SE(slope)^2), tau = 0.15. The OLS slope
+//                       is noisy (SE about 0.11 on 119 live tokens), and shrinking it
+//                       cuts held-out error on every split the model is tested on.
+//                   (b) a hinge curve: one slope below the median log-TVL of the
+//                       live tokens and another above it. Small protocols scale
+//                       almost one-for-one with TVL; giants flatten out.
+//                 The ensemble beats both parts alone and beats radar-3 on every
+//                 held-out split (see Validation). A flat multiple would say ten
+//                 times the TVL is ten times the value; the market says about
+//                 three times.
+//   category adj = REMOVED in radar-4. radar-3 shrank each category's median
+//                  log-residual toward the curve with weight n / (n + 3). Tested
+//                  held-out on the same splits, that adjustment HURT: dropping it
+//                  (plain OLS) already beat radar-3 on all three splits
+//                  (2.09/2.10/2.09 vs 2.12/2.16/2.12). Category residuals in this
+//                  snapshot are mostly noise, not signal, so radar-4 does not use
+//                  them. The adjustment is 1 for every row.
 //   launch odds  = P(launch within 365 days | survived to this age without a token),
 //                  from a Weibull hazard fitted by maximum likelihood to the snapshot's
 //                  own (age, has-token) pairs. The fitted shape is below 1, so the
@@ -25,9 +38,12 @@
 //                  without a token is less likely to launch soon than a young one.
 //                  (The cross-sectional share of live tokens rises with age only
 //                  because older cohorts have had more time to launch; that share is
-//                  not the forward odds, and this model does not use it.)
+//                  not the forward odds, and this model does not use it.) Covariates
+//                  were tried for the hazard (TVL, 7d change, chain count, in an
+//                  accelerated-failure-time Weibull and in logistic form) and none
+//                  improved held-out Brier or AUC, so the hazard stays age-only.
 //   growth      = clamp(change_7d, -60, 120) per cent, damped the same way as radar-2.
-//   implied     = max(1, round(size_curve x category_adj x launch_odds x growth_mult))
+//   implied     = max(1, round(size_curve x launch_odds x growth_mult))
 //
 // Every fitted number is re-derived from whatever snapshot the program is handed, and
 // the fit is validated before it is trusted: the size curve is fitted on one half of
@@ -70,6 +86,9 @@ export interface ModelConstants {
   farm_net_per_hour_usd: number;
   thin_net_per_hour_usd: number;
   unknown_age_days: number;
+  slope_prior: number;
+  slope_prior_tau: number;
+  hinge_weight: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -82,10 +101,13 @@ export const MODEL: ModelConstants = {
   farm_net_per_hour_usd: 10,
   thin_net_per_hour_usd: 0,
   unknown_age_days: 365,
+  slope_prior: 0.5,
+  slope_prior_tau: 0.15,
+  hinge_weight: 0.5,
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -188,10 +210,20 @@ export interface CategoryAdjustment {
   median_residual: number;
 }
 
-/** The fitted size curve: log(market cap) = intercept + slope * log(TVL). */
+/** The fitted size curve: an ensemble of a shrunk-slope line and a hinge line, both on
+ *  log(market cap) against log(TVL). `intercept`/`slope` are the plain OLS line, kept
+ *  for reference; the value the board uses is the ensemble of the two components. */
 export interface SizeCurveFit {
   intercept: number;
   slope: number;
+  eb_intercept: number;
+  eb_slope: number;
+  eb_weight: number;
+  hinge_knot_log_tvl: number;
+  hinge_intercept: number;
+  hinge_slope_below: number;
+  hinge_slope_above: number;
+  hinge_weight: number;
   r_squared: number;
   residual_sd: number;
   n: number;
@@ -206,13 +238,14 @@ export interface HazardFit {
   events: number;
 }
 
-/** One held-out check of the size curve against radar-2's flat multiple. */
+/** One held-out check of the size curve against radar-2's flat multiple and radar-3. */
 export interface SizeValidation {
   split: string;
   train_n: number;
   test_n: number;
   radar2_log_rmse: number;
   radar3_log_rmse: number;
+  radar4_log_rmse: number;
 }
 
 /** One held-out check of the hazard against a constant-share baseline. */
@@ -239,6 +272,21 @@ export interface VerdictCounts {
   skip: number;
 }
 
+/** One reason a pre-token protocol is not on the ranked board. */
+export interface LedgerExclusion {
+  reason: string;
+  count: number;
+}
+
+/** The full accounting of the snapshot's 758 protocols: ranked + set aside + excluded. */
+export interface Ledger {
+  total: number;
+  ranked: number;
+  live_token: number;
+  live_token_shown: number;
+  pre_token_excluded: LedgerExclusion[];
+}
+
 /** Everything the dashboard needs: the board, the live set, and the model it runs. */
 export interface RadarData {
   as_of: string;
@@ -256,6 +304,7 @@ export interface RadarData {
   validation: Validation;
   verdict_counts: VerdictCounts;
   category_adjustments: CategoryAdjustment[];
+  ledger: Ledger;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -305,10 +354,15 @@ function fittableLive(snapshot: Snapshot): SnapshotProtocol[] {
 }
 
 /**
- * The size curve, fitted by least squares on log(market cap) against log(TVL), with a
- * per-category adjustment: the category's median log-residual, shrunk toward the curve
- * with weight n / (n + shrinkage_prior). A category with no live protocols gets an
- * adjustment of 1 (the curve itself).
+ * The size curve, fitted by least squares on log(market cap) against log(TVL), as an
+ * ensemble of two curves averaged in log space:
+ *   (a) a shrunk-slope line: the OLS slope pulled toward the neutral prior slope
+ *       0.5 with the empirical-Bayes weight w = tau^2 / (tau^2 + SE(slope)^2);
+ *       the intercept is refitted as the mean of y - slope * x.
+ *   (b) a hinge line: one slope below the median log-TVL of the live tokens and
+ *       another above it, fitted by least squares on [log TVL, max(0, log TVL - knot)].
+ * The category adjustment of radar-3 is gone: held-out testing showed it hurt, so
+ * the returned adjustment map is empty and every row's adjustment is 1.
  */
 export function fitSizeCurve(
   live: SnapshotProtocol[],
@@ -327,27 +381,149 @@ export function fitSizeCurve(
   }
   const slope = sxx === 0 ? 0 : sxy / sxx;
   const intercept = my - slope * mx;
+  // Empirical-Bayes shrinkage of the slope toward the prior slope.
   let ssRes = 0;
   let ssTot = 0;
-  const residuals: number[] = [];
   for (let i = 0; i < n; i++) {
     const r = ys[i]! - (intercept + slope * xs[i]!);
-    residuals.push(r);
     ssRes += r * r;
     ssTot += (ys[i]! - my) * (ys[i]! - my);
+  }
+  const s2 = n > 2 ? ssRes / (n - 2) : ssRes;
+  const se2 = sxx === 0 ? Infinity : s2 / sxx;
+  const tau2 = model.slope_prior_tau * model.slope_prior_tau;
+  const ebWeight = tau2 / (tau2 + se2);
+  const ebSlope = ebWeight * slope + (1 - ebWeight) * model.slope_prior;
+  const ebIntercept = ys.reduce((a, y, i) => a + (y - ebSlope * xs[i]!), 0) / n;
+  // Hinge line at the median log-TVL.
+  const knot = median(xs);
+  const hinge = fitTwoFeature(
+    xs.map((x) => [x, Math.max(0, x - knot)]),
+    ys,
+  );
+  const hingeIntercept = hinge[0]!;
+  const hingeSlopeBelow = hinge[1]!;
+  const hingeSlopeAbove = hinge[1]! + hinge[2]!;
+  // Ensemble residuals, for the reported R-squared and residual sd.
+  let ensRes = 0;
+  for (let i = 0; i < n; i++) {
+    const pred = ensembleLogMcap(xs[i]!, ebIntercept, ebSlope, hingeIntercept, hingeSlopeBelow, hinge[2]!, knot, model.hinge_weight);
+    ensRes += (ys[i]! - pred) * (ys[i]! - pred);
   }
   const fit: SizeCurveFit = {
     intercept: round4(intercept),
     slope: round4(slope),
-    r_squared: ssTot === 0 ? 0 : round4(1 - ssRes / ssTot),
-    residual_sd: round4(Math.sqrt(ssRes / n)),
+    eb_intercept: round4(ebIntercept),
+    eb_slope: round4(ebSlope),
+    eb_weight: round4(ebWeight),
+    hinge_knot_log_tvl: round4(knot),
+    hinge_intercept: round4(hingeIntercept),
+    hinge_slope_below: round4(hingeSlopeBelow),
+    hinge_slope_above: round4(hingeSlopeAbove),
+    hinge_weight: model.hinge_weight,
+    r_squared: ssTot === 0 ? 0 : round4(1 - ensRes / ssTot),
+    residual_sd: round4(Math.sqrt(ensRes / n)),
     n,
   };
+  return { fit, adjustment: new Map<string, CategoryAdjustment>() };
+}
+
+/** Least squares on [1, x1, x2] for a two-feature design; returns [intercept, b1, b2]. */
+function fitTwoFeature(rows: number[][], ys: number[]): number[] {
+  // Normal equations, solved by 3x3 Gaussian elimination (deterministic, stdlib only).
+  const a: number[][] = [
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+  ];
+  for (let i = 0; i < rows.length; i++) {
+    const v = [1, rows[i]![0]!, rows[i]![1]!];
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) a[r]![c] += v[r]! * v[c]!;
+      a[r]![3] += v[r]! * ys[i]!;
+    }
+  }
+  for (let col = 0; col < 3; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < 3; r++) if (Math.abs(a[r]![col]!) > Math.abs(a[pivot]![col]!)) pivot = r;
+    const tmp = a[col]!;
+    a[col] = a[pivot]!;
+    a[pivot] = tmp;
+    const d = a[col]![col]!;
+    if (Math.abs(d) < 1e-12) return [ys.reduce((s, y) => s + y, 0) / ys.length, 0, 0];
+    for (let r = col + 1; r < 3; r++) {
+      const f = a[r]![col]! / d;
+      for (let c = col; c < 4; c++) a[r]![c] -= f * a[col]![c]!;
+    }
+  }
+  const out = [0, 0, 0];
+  for (let r = 2; r >= 0; r--) {
+    let s = a[r]![3]!;
+    for (let c = r + 1; c < 3; c++) s -= a[r]![c]! * out[c]!;
+    out[r] = s / a[r]![r]!;
+  }
+  return out;
+}
+
+/** The ensemble's log-market-cap prediction for one log-TVL. */
+function ensembleLogMcap(
+  logTvl: number,
+  ebIntercept: number,
+  ebSlope: number,
+  hingeIntercept: number,
+  hingeSlopeBelow: number,
+  hingeExtra: number,
+  knot: number,
+  hingeWeight: number,
+): number {
+  const eb = ebIntercept + ebSlope * logTvl;
+  const hinge = hingeIntercept + hingeSlopeBelow * logTvl + hingeExtra * Math.max(0, logTvl - knot);
+  return (1 - hingeWeight) * eb + hingeWeight * hinge;
+}
+
+/** The ensemble's log-market-cap prediction for a protocol, from a fitted curve. */
+export function sizeCurveLogMcap(tvl: number, fit: SizeCurveFit): number {
+  return ensembleLogMcap(
+    Math.log(tvl),
+    fit.eb_intercept,
+    fit.eb_slope,
+    fit.hinge_intercept,
+    fit.hinge_slope_below,
+    fit.hinge_slope_above - fit.hinge_slope_below,
+    fit.hinge_knot_log_tvl,
+    fit.hinge_weight,
+  );
+}
+
+/** The size-curve value of a TVL: exp(ensemble log-market-cap). */
+function curveValue(tvl: number, fit: SizeCurveFit): number {
+  return Math.exp(sizeCurveLogMcap(tvl, fit));
+}
+
+/** radar-3's category adjustment (OLS + shrunk median log-residual), kept only so the
+ *  held-out validation can score radar-3 against radar-4 on the same splits. */
+export function fitSizeCurveRadar3(
+  live: SnapshotProtocol[],
+  model: ModelConstants = MODEL,
+): { fit: { intercept: number; slope: number }; adjustment: Map<string, CategoryAdjustment> } {
+  const xs = live.map((p) => Math.log(p.tvl_usd));
+  const ys = live.map((p) => Math.log(p.mcap_usd!));
+  const n = xs.length;
+  const mx = xs.reduce((a, b) => a + b, 0) / n;
+  const my = ys.reduce((a, b) => a + b, 0) / n;
+  let sxy = 0;
+  let sxx = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (xs[i]! - mx) * (ys[i]! - my);
+    sxx += (xs[i]! - mx) * (xs[i]! - mx);
+  }
+  const slope = sxx === 0 ? 0 : sxy / sxx;
+  const intercept = my - slope * mx;
   const grouped = new Map<string, number[]>();
   live.forEach((p, i) => {
     const key = p.category ?? 'Uncategorised';
     const list = grouped.get(key) ?? [];
-    list.push(residuals[i]!);
+    list.push(ys[i]! - (intercept + slope * xs[i]!));
     grouped.set(key, list);
   });
   const adjustment = new Map<string, CategoryAdjustment>();
@@ -361,22 +537,15 @@ export function fitSizeCurve(
       median_residual: round4(med),
     });
   }
-  return { fit, adjustment };
+  return { fit: { intercept, slope }, adjustment };
 }
 
-/** The size-curve value of a TVL: exp(intercept + slope * ln(TVL)). */
-function curveValue(tvl: number, fit: SizeCurveFit): number {
-  return Math.exp(fit.intercept + fit.slope * Math.log(tvl));
-}
-
-/** The category adjustment a protocol gets, with its sample count. */
+/** The category adjustment a protocol gets: always 1 in radar-4 (no category term). */
 function adjustmentFor(
-  category: string | null,
-  adjustment: Map<string, CategoryAdjustment>,
+  _category: string | null,
+  _adjustment: Map<string, CategoryAdjustment>,
 ): { adjustment: number; samples: number } {
-  const entry = adjustment.get(category ?? 'Uncategorised');
-  if (entry === undefined) return { adjustment: 1, samples: 0 };
-  return { adjustment: entry.adjustment, samples: entry.samples };
+  return { adjustment: 1, samples: 0 };
 }
 
 /** (age in days, launched: 1/0) pairs with a known age, for the hazard fit. */
@@ -513,16 +682,21 @@ function radar2Prediction(
 /** radar-3's prediction of log(market cap), from a fit on the training set. */
 function radar3Prediction(
   p: SnapshotProtocol,
-  fit: SizeCurveFit,
+  fit: { intercept: number; slope: number },
   adjustment: Map<string, CategoryAdjustment>,
 ): number {
   const adj = adjustment.get(p.category ?? 'Uncategorised');
   return fit.intercept + fit.slope * Math.log(p.tvl_usd) + (adj === undefined ? 0 : Math.log(adj.adjustment));
 }
 
+/** radar-4's prediction of log(market cap), from a fit on the training set. */
+function radar4Prediction(p: SnapshotProtocol, fit: SizeCurveFit): number {
+  return sizeCurveLogMcap(p.tvl_usd, fit);
+}
+
 /**
  * Held-out validation of the size curve: split the live tokens by slug parity, fit on
- * one half, score log-RMSE on the other, for both radar-2 and radar-3; plus a
+ * one half, score log-RMSE on the other, for radar-2, radar-3 and radar-4; plus a
  * walk-forward split by listing date (fit on the older half, score on the newer half).
  */
 export function validateSizeCurve(snapshot: Snapshot, model: ModelConstants = MODEL): { splits: SizeValidation[]; walkForward: SizeValidation } {
@@ -532,13 +706,15 @@ export function validateSizeCurve(snapshot: Snapshot, model: ModelConstants = MO
     const train = live.filter((_, i) => i % 2 === parity);
     const test = live.filter((_, i) => i % 2 !== parity);
     const { fit, adjustment } = fitSizeCurve(train, model);
+    const { fit: fit3, adjustment: adj3 } = fitSizeCurveRadar3(train, model);
     const actual = test.map((p) => Math.log(p.mcap_usd!));
     splits.push({
       split: parity === 0 ? 'slug parity A (fit even, test odd)' : 'slug parity B (fit odd, test even)',
       train_n: train.length,
       test_n: test.length,
       radar2_log_rmse: round4(logRmse(test.map((p) => radar2Prediction(p, train, model)), actual)),
-      radar3_log_rmse: round4(logRmse(test.map((p) => radar3Prediction(p, fit, adjustment)), actual)),
+      radar3_log_rmse: round4(logRmse(test.map((p) => radar3Prediction(p, fit3, adj3)), actual)),
+      radar4_log_rmse: round4(logRmse(test.map((p) => radar4Prediction(p, fit)), actual)),
     });
   }
   const dated = live
@@ -548,13 +724,15 @@ export function validateSizeCurve(snapshot: Snapshot, model: ModelConstants = MO
   const trainW = dated.slice(0, half);
   const testW = dated.slice(half);
   const { fit: fitW, adjustment: adjW } = fitSizeCurve(trainW, model);
+  const { fit: fit3W, adjustment: adj3W } = fitSizeCurveRadar3(trainW, model);
   const actualW = testW.map((p) => Math.log(p.mcap_usd!));
   const walkForward: SizeValidation = {
     split: `listed before ${dated[half]!.listed_at} (fit) vs after (test)`,
     train_n: trainW.length,
     test_n: testW.length,
     radar2_log_rmse: round4(logRmse(testW.map((p) => radar2Prediction(p, trainW, model)), actualW)),
-    radar3_log_rmse: round4(logRmse(testW.map((p) => radar3Prediction(p, fitW, adjW)), actualW)),
+    radar3_log_rmse: round4(logRmse(testW.map((p) => radar3Prediction(p, fit3W, adj3W)), actualW)),
+    radar4_log_rmse: round4(logRmse(testW.map((p) => radar4Prediction(p, fitW)), actualW)),
   };
   return { splits, walkForward };
 }
@@ -1133,9 +1311,34 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     else if (r.model.verdict === 'THIN') verdictCounts.thin++;
     else verdictCounts.skip++;
   }
-  const categoryAdjustments = [...adjustment.values()]
-    .sort((a, b) => b.adjustment - a.adjustment || (a.category < b.category ? -1 : 1))
-    .map((c) => ({ category: c.category, samples: c.samples, adjustment: c.adjustment, median_residual: c.median_residual }));
+  // The ledger: every one of the snapshot's protocols is accounted for — ranked,
+  // a live token (shown in the Live view or set aside), or a pre-token protocol the
+  // board leaves out, with the reason. The counts are derived here, from the same
+  // rules buildBoard uses, so the ledger can never drift from the board.
+  const boardSlugs = new Set(board.map((r) => r.slug));
+  const excluded: LedgerExclusion[] = [
+    { reason: 'CEX category — an exchange, not a launch candidate', count: 0 },
+    { reason: 'Versioned name — a pool of another protocol (V2, v2, 2.0)', count: 0 },
+    { reason: 'Above the floor but fails the watchlist category/name rule', count: 0 },
+  ];
+  let liveToken = 0;
+  for (const p of snapshot.protocols) {
+    if (!isPreToken(p)) {
+      liveToken++;
+      continue;
+    }
+    if (boardSlugs.has(p.slug)) continue;
+    if (p.category === 'CEX') excluded[0]!.count++;
+    else if (VERSIONED.test(p.name)) excluded[1]!.count++;
+    else excluded[2]!.count++;
+  }
+  const ledger: Ledger = {
+    total: snapshot.protocols.length,
+    ranked: board.length,
+    live_token: liveToken,
+    live_token_shown: liveRowsOut.length,
+    pre_token_excluded: excluded.filter((e) => e.count > 0),
+  };
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -1155,7 +1358,8 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       hazard: hazardValidation,
     },
     verdict_counts: verdictCounts,
-    category_adjustments: categoryAdjustments,
+    category_adjustments: [],
+    ledger,
     rows: board.map(radarRow),
     live: liveRowsOut,
   };

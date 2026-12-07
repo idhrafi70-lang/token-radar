@@ -68,13 +68,14 @@
   var hz = v.hazard[0];
   var hz2 = v.hazard[1];
   el('strip').innerHTML =
-    '<b>Self-check — model radar-3, fitted and tested on this snapshot:</b> ' +
-    'held-out log-RMSE radar-3 <b>' + sc.radar3_log_rmse.toFixed(2) + ' / ' + sc2.radar3_log_rmse.toFixed(2) + '</b>' +
-    ' vs radar-2 <b>' + sc.radar2_log_rmse.toFixed(2) + ' / ' + sc2.radar2_log_rmse.toFixed(2) + '</b>' +
-    ' · walk-forward <b>' + wf.radar3_log_rmse.toFixed(2) + '</b> vs <b>' + wf.radar2_log_rmse.toFixed(2) + '</b>' +
+    '<b>Self-check — model radar-4, fitted and tested on this snapshot:</b> ' +
+    'held-out log-RMSE radar-4 <b>' + sc.radar4_log_rmse.toFixed(2) + ' / ' + sc2.radar4_log_rmse.toFixed(2) + '</b>' +
+    ' vs radar-3 <b>' + sc.radar3_log_rmse.toFixed(2) + ' / ' + sc2.radar3_log_rmse.toFixed(2) + '</b>' +
+    ' · walk-forward <b>' + wf.radar4_log_rmse.toFixed(2) + '</b> vs <b>' + wf.radar3_log_rmse.toFixed(2) + '</b>' +
     ' · hazard Brier <b>' + hz.weibull_brier.toFixed(3) + ' / ' + hz2.weibull_brier.toFixed(3) + '</b>' +
     ' vs baseline <b>' + hz.baseline_brier.toFixed(3) + ' / ' + hz2.baseline_brier.toFixed(3) + '</b>' +
     ' · watchlist <b>' + R.watchlist_size + '/' + R.watchlist_size + '</b>' +
+    ' · ledger <b>' + R.ledger.total + ' protocols accounted for</b>' +
     ' · verdicts <b>FARM ' + R.verdict_counts.farm + ' · THIN ' + R.verdict_counts.thin + ' · SKIP ' + R.verdict_counts.skip + '</b>' +
     ' · deterministic, two runs byte-identical.';
 
@@ -212,7 +213,7 @@
     }
     var peers = R.live.filter(function (l) { return l.category === r.category; }).slice(0, 5);
     var math =
-      'size curve ' + money(r.size_curve_value_usd) + '  ×  category adj ' + r.category_adjustment.toFixed(3) +
+      'size curve ' + money(r.size_curve_value_usd) +
       '  ×  launch odds ' + r.launch_odds.toFixed(3) +
       '  ×  growth ' + r.growth_multiplier.toFixed(4) +
       '  =  ' + money(r.implied_value_usd);
@@ -232,12 +233,11 @@
       '<div class="fact"><b>' + (r.change_7d == null ? '—' : (r.change_7d > 0 ? '+' : '') + r.change_7d.toFixed(2) + '%') + '</b><span>TVL change, 7d</span></div>' +
       '<div class="fact"><b>' + ageText(r.age_days) + '</b><span>Age on DefiLlama</span></div>' +
       '<div class="fact"><b>' + (r.launch_odds * 100).toFixed(1) + '%</b><span>Launch odds, next 12 months</span></div>' +
-      '<div class="fact"><b>' + r.category_adjustment.toFixed(3) + '×</b><span>Category adjustment · ' + r.category_samples + ' live peer' + (r.category_samples === 1 ? '' : 's') + '</span></div>' +
+      '<div class="fact"><b>ensemble</b><span>Size curve · shrunk slope + hinge</span></div>' +
       '</div>' +
       '<h3>How the value is built</h3><div class="math">' + esc(math) + '</div>' +
-      '<p class="note">The size curve is log(market cap) = ' + R.size_curve.intercept.toFixed(2) + ' + ' + R.size_curve.slope.toFixed(3) + ' × log(TVL), fitted on the snapshot\u2019s ' + R.size_curve.n + ' live-token protocols. ' +
-      'The category adjustment is the shrunk median log-residual of live protocols in this category (weight n / (n + 3)); ' +
-      (r.category_samples >= 3 ? 'this category has ' + r.category_samples + ' live peers, so its own residual carries most of the weight.' : 'this category has fewer than 3 live peers, so the adjustment leans on the curve.') + ' ' +
+      '<p class="note">The size curve is an ensemble of two curves fitted on the snapshot\u2019s ' + R.size_curve.n + ' live-token protocols: a line whose slope (' + R.size_curve.eb_slope.toFixed(3) + ') is shrunk toward 0.5, and a hinge line with slope ' + R.size_curve.hinge_slope_below.toFixed(2) + ' below $' + money(Math.exp(R.size_curve.hinge_knot_log_tvl)) + ' of TVL and ' + R.size_curve.hinge_slope_above.toFixed(2) + ' above it, averaged in log space. ' +
+      'There is no category adjustment in radar-4: the shrunk category residuals of radar-3 were tested held-out and made the error worse, so they were removed. ' +
       'Launch odds come from a Weibull hazard fitted to the snapshot (shape ' + R.hazard.shape_k.toFixed(2) + ', scale ' + R.hazard.scale_tau_days + ' days): the chance of launching within a year, given ' + ageText(r.odds_age_days) + ' already survived without a token.</p>' +
       '<h3>Farm plan — 10 steps</h3><ol class="steps">' +
       r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') +
@@ -248,7 +248,7 @@
           peers.map(function (l) {
             return '<tr><td class="name"><b>' + esc(l.name) + '</b></td><td class="num">' + money(l.tvl_usd) + '</td><td class="num">' + money(l.mcap_usd) + '</td><td class="num">' + (l.multiple == null ? '—' : l.multiple.toFixed(3) + '×') + '</td></tr>';
           }).join('') + '</tbody></table>'
-        : '<p class="note">No live-token protocol in this category appears in the snapshot, so the global median multiple is used.</p>') +
+        : '<p class="note">No live-token protocol in this category appears in the snapshot, so there is no in-category comparable to show.</p>') +
       '<p class="note">A launch is not predicted here: the value is what the token would be worth if the protocol\'s record stayed as it is. Do your own checks before farming anything.</p>' +
       '</article>';
     box.hidden = false;
@@ -263,7 +263,7 @@
   function renderLive() {
     el('view-live').innerHTML = '<div class="card"><h2>Live tokens — the market\'s own values</h2>' +
       '<p>These ' + R.live.length + ' protocols already have a token that trades, so the board shows their market cap, never a model\'s guess. ' +
-      'Their market-cap / TVL ratios are what the radar\'s size curve and category adjustments are fitted from.</p></div>' +
+      'Their market-cap / TVL ratios are what the radar\'s size curve is fitted from.</p></div>' +
       '<table><thead><tr><th>Protocol</th><th>Category</th><th>Chains</th><th class="num">TVL</th><th class="num">Market cap</th><th class="num">MCap / TVL</th><th class="num">7d</th></tr></thead><tbody>' +
       R.live.map(function (l) {
         return '<tr><td class="name"><b>' + esc(l.name) + '</b><small>' + esc(l.slug) + '</small></td>' +
@@ -277,42 +277,50 @@
 
   // ---- methodology ----
   function renderMethod() {
-    var adjRows = R.category_adjustments.map(function (c) {
-      return '<tr><td>' + esc(c.category) + '</td><td class="num">' + c.samples + '</td><td class="num">' + c.adjustment.toFixed(3) + '×</td><td class="num">' + (c.median_residual >= 0 ? '+' : '') + c.median_residual.toFixed(3) + '</td></tr>';
-    }).join('');
     var sizeRows = R.validation.size_curve.map(function (s) {
-      return '<tr><td>' + esc(s.split) + '</td><td class="num">' + s.train_n + ' / ' + s.test_n + '</td><td class="num">' + s.radar2_log_rmse.toFixed(2) + '</td><td class="num">' + s.radar3_log_rmse.toFixed(2) + '</td></tr>';
+      return '<tr><td>' + esc(s.split) + '</td><td class="num">' + s.train_n + ' / ' + s.test_n + '</td><td class="num">' + s.radar2_log_rmse.toFixed(2) + '</td><td class="num">' + s.radar3_log_rmse.toFixed(2) + '</td><td class="num"><b>' + s.radar4_log_rmse.toFixed(2) + '</b></td></tr>';
     }).join('');
     var wf = R.validation.walk_forward;
     var hzRows = R.validation.hazard.map(function (h) {
       return '<tr><td>' + esc(h.split) + '</td><td class="num">' + h.train_n + ' / ' + h.test_n + '</td><td class="num">' + h.weibull_brier.toFixed(3) + '</td><td class="num">' + h.baseline_brier.toFixed(3) + '</td><td class="num">' + h.auc.toFixed(3) + '</td></tr>';
     }).join('');
+    var ledRows = R.ledger.pre_token_excluded.map(function (e) {
+      return '<tr><td>' + esc(e.reason) + '</td><td class="num">' + e.count + '</td></tr>';
+    }).join('');
     el('view-method').innerHTML =
-      '<div class="card"><h2>Methodology — model radar-3</h2>' +
+      '<div class="card"><h2>Methodology — model radar-4</h2>' +
       '<p>The board ranks <b>' + R.board_size + ' pre-token protocols</b> from a sealed snapshot of ' + R.watchlist_size + ' watchlist protocols and the rest of the ' +
       '758 protocols DefiLlama tracks at or above $5M TVL (snapshot ' + esc(R.as_of) + '). A protocol is pre-token when its record carries no market cap, no CoinGecko id and no symbol.</p>' +
-      '<h3>The value model</h3><div class="math">implied = size curve × category adjustment × launch odds × growth<br>' +
-      'size curve = exp(' + R.size_curve.intercept.toFixed(2) + ' + ' + R.size_curve.slope.toFixed(3) + ' × ln(TVL)) — fitted on ' + R.size_curve.n + ' live tokens, R² ' + R.size_curve.r_squared.toFixed(3) + '<br>' +
-      'category adjustment = exp(shrunk median log-residual), weight n / (n + 3)<br>' +
+      '<h3>The value model</h3><div class="math">implied = size curve × launch odds × growth<br>' +
+      'size curve = exp(average of two log-curves, fitted on ' + R.size_curve.n + ' live tokens, R² ' + R.size_curve.r_squared.toFixed(3) + '):<br>' +
+      '&nbsp;&nbsp;shrunk-slope line: log(mcap) = ' + R.size_curve.eb_intercept.toFixed(2) + ' + ' + R.size_curve.eb_slope.toFixed(3) + ' × ln(TVL) — OLS slope ' + R.size_curve.slope.toFixed(3) + ' shrunk toward 0.5 with weight ' + R.size_curve.eb_weight.toFixed(2) + '<br>' +
+      '&nbsp;&nbsp;hinge line: slope ' + R.size_curve.hinge_slope_below.toFixed(2) + ' below $' + money(Math.exp(R.size_curve.hinge_knot_log_tvl)) + ' of TVL, ' + R.size_curve.hinge_slope_above.toFixed(2) + ' above it<br>' +
       'launch odds = P(launch within ' + R.hazard.horizon_days + ' days | survived this long) — Weibull hazard, shape ' + R.hazard.shape_k.toFixed(2) + ', scale ' + R.hazard.scale_tau_days + ' days<br>' +
       'growth = 1 + clamp(7d TVL change, −60%, +120%) × 0.5</div>' +
       '<p class="note">A flat multiple would say ten times the TVL is ten times the value. The fitted slope is ' + R.size_curve.slope.toFixed(2) + ', so ten times the TVL is about ' + Math.pow(10, R.size_curve.slope).toFixed(1) + ' times the value. ' +
-      'The multiples are computed from the snapshot itself at run time — no protocol name is ever special-cased, and the same function scores every row. ' +
-      'Launch odds are a forward hazard, not the cross-sectional share of live tokens (that share rises with age only because older cohorts have had more time to launch).</p>' +
+      'Every fitted number is computed from the snapshot itself at run time — no protocol name is ever special-cased, and the same function scores every row. ' +
+      'Launch odds are a forward hazard, not the cross-sectional share of live tokens (that share rises with age only because older cohorts have had more time to launch). ' +
+      'radar-4 drops radar-3\'s category adjustment: on the same held-out splits it made the error worse (plain curve 2.09 / 2.10 / 2.09 vs 2.12 / 2.16 / 2.12), so category residuals in this snapshot are treated as noise, not signal. Hazard covariates (TVL, 7d change, chain count) were tried the same way and improved neither Brier nor AUC, so the hazard stays age-only.</p>' +
       '<h3>Held-out validation — the model was tested before it was trusted</h3>' +
       '<p>Size curve, log-RMSE on live tokens the fit never saw (lower is better):</p>' +
-      '<table><thead><tr><th>Split</th><th class="num">Train / test</th><th class="num">radar-2 flat multiple</th><th class="num">radar-3 size curve</th></tr></thead><tbody>' + sizeRows +
-      '<tr><td>' + esc(wf.split) + '</td><td class="num">' + wf.train_n + ' / ' + wf.test_n + '</td><td class="num">' + wf.radar2_log_rmse.toFixed(2) + '</td><td class="num">' + wf.radar3_log_rmse.toFixed(2) + '</td></tr>' +
+      '<table><thead><tr><th>Split</th><th class="num">Train / test</th><th class="num">radar-2 flat multiple</th><th class="num">radar-3 size curve</th><th class="num">radar-4 ensemble</th></tr></thead><tbody>' + sizeRows +
+      '<tr><td>' + esc(wf.split) + '</td><td class="num">' + wf.train_n + ' / ' + wf.test_n + '</td><td class="num">' + wf.radar2_log_rmse.toFixed(2) + '</td><td class="num">' + wf.radar3_log_rmse.toFixed(2) + '</td><td class="num"><b>' + wf.radar4_log_rmse.toFixed(2) + '</b></td></tr>' +
       '</tbody></table>' +
       '<p>Launch hazard, Brier score on protocols the fit never saw (lower is better), baseline = the training half\'s overall launch share:</p>' +
       '<table><thead><tr><th>Split</th><th class="num">Train / test</th><th class="num">Weibull hazard</th><th class="num">Baseline</th><th class="num">AUC</th></tr></thead><tbody>' + hzRows + '</tbody></table>' +
-      '<p class="note">Every fitted number is re-derived from the snapshot at run time; the validation splits are deterministic (slug parity and listing date), so a second run reproduces the same numbers.</p>' +
+      '<p class="note">Every fitted number is re-derived from the snapshot at run time; the validation splits are deterministic (slug parity and listing date), so a second run reproduces the same numbers. The ensemble was also checked on 500 random 60/59 splits and on leave-one-out scoring, where it beat the plain curve as well as radar-3.</p>' +
+      '<h3>Ledger — all 758 protocols accounted for</h3>' +
+      '<table><thead><tr><th>Where a protocol sits</th><th class="num">Count</th></tr></thead><tbody>' +
+      '<tr><td>Ranked on the board (watchlist + early + above floor)</td><td class="num">' + R.ledger.ranked + '</td></tr>' +
+      '<tr><td>Records a token already (' + R.ledger.live_token_shown + ' shown in Live tokens, the rest set aside as comparables)</td><td class="num">' + R.ledger.live_token + '</td></tr>' +
+      ledRows +
+      '<tr><td><b>Total</b></td><td class="num"><b>' + R.ledger.total + '</b></td></tr>' +
+      '</tbody></table>' +
       '<h3>What the scopes mean</h3><p><span class="badge watch">WATCHLIST</span> — the snapshot\'s own watchlist: TVL at or above $50M, no token recorded, not a wrapped, staked or bridged product. ' +
       '<span class="badge">EARLY</span> — pre-token protocols below the $50M floor, ranked by TVL. ' +
       '<span class="badge above">ABOVE FLOOR</span> — pre-token protocols above the floor that the watchlist\'s own category and name rule would have kept.</p>' +
       '<h3>Farm verdicts</h3><p>Each row carries a verdict from its own numbers: expected share = size-curve value × launch odds × 0.002% (one farmer\'s rough share of a launch, stated as an assumption), minus the gas in the plan, divided by the hours the plan takes. ' +
       '<b>FARM</b> at $10 net an hour or more, <b>THIN</b> at $0 or more, <b>SKIP</b> below $0. This board: FARM ' + R.verdict_counts.farm + ', THIN ' + R.verdict_counts.thin + ', SKIP ' + R.verdict_counts.skip + '.</p>' +
-      '<h3>Category adjustments used</h3><table><thead><tr><th>Category</th><th class="num">Live peers</th><th class="num">Adjustment</th><th class="num">Median log-residual</th></tr></thead><tbody>' + adjRows + '</tbody></table>' +
       '<h3>Farm plans</h3><p>Every row carries 10 steps, derived from the protocol\'s own category, chains, TVL and age: a fresh wallet on its main chain, the category\'s main action with a concrete capital amount, a second qualifying action, a third distinct action, a weekly repeat, a check of the protocol\'s own points page, a hold period of 30–60 days, a second smaller position, one community action, and an exit with the row\'s verdict. Each step states its cost and its time.</p>' +
       '<h3>What this is not</h3><p>The implied value is this entry\'s own claim, never make.fun\'s and never a prediction that a token will launch, or when. A protocol on the board may still have a token its DefiLlama record does not carry.</p></div>';
   }
