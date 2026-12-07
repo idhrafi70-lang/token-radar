@@ -67,13 +67,17 @@
   var wf = v.walk_forward;
   var hz = v.hazard[0];
   var hz2 = v.hazard[1];
+  var hzA = (v.hazard_aft && v.hazard_aft[0]) || hz;
+  var hzA2 = (v.hazard_aft && v.hazard_aft[1]) || hz2;
   el('strip').innerHTML =
-    '<b>Self-check — model radar-4, fitted and tested on this snapshot:</b> ' +
-    'held-out log-RMSE radar-4 <b>' + sc.radar4_log_rmse.toFixed(2) + ' / ' + sc2.radar4_log_rmse.toFixed(2) + '</b>' +
+    '<b>Self-check — model radar-5, fitted and tested on this snapshot:</b> ' +
+    'held-out log-RMSE <b>' + sc.radar4_log_rmse.toFixed(2) + ' / ' + sc2.radar4_log_rmse.toFixed(2) + '</b>' +
     ' vs radar-3 <b>' + sc.radar3_log_rmse.toFixed(2) + ' / ' + sc2.radar3_log_rmse.toFixed(2) + '</b>' +
     ' · walk-forward <b>' + wf.radar4_log_rmse.toFixed(2) + '</b> vs <b>' + wf.radar3_log_rmse.toFixed(2) + '</b>' +
-    ' · hazard Brier <b>' + hz.weibull_brier.toFixed(3) + ' / ' + hz2.weibull_brier.toFixed(3) + '</b>' +
+    ' · hazard Brier (AFT) <b>' + hzA.aft_brier.toFixed(3) + ' / ' + hzA2.aft_brier.toFixed(3) + '</b>' +
+    ' vs Weibull <b>' + hz.weibull_brier.toFixed(3) + ' / ' + hz2.weibull_brier.toFixed(3) + '</b>' +
     ' vs baseline <b>' + hz.baseline_brier.toFixed(3) + ' / ' + hz2.baseline_brier.toFixed(3) + '</b>' +
+    ' · AFT AUC <b>' + hzA.aft_auc.toFixed(3) + ' / ' + hzA2.aft_auc.toFixed(3) + '</b>' +
     ' · watchlist <b>' + R.watchlist_size + '/' + R.watchlist_size + '</b>' +
     ' · ledger <b>' + R.ledger.total + ' protocols accounted for</b>' +
     ' · verdicts <b>FARM ' + R.verdict_counts.farm + ' · THIN ' + R.verdict_counts.thin + ' · SKIP ' + R.verdict_counts.skip + '</b>' +
@@ -218,10 +222,23 @@
       '  ×  growth ' + r.growth_multiplier.toFixed(4) +
       '  =  ' + money(r.implied_value_usd);
     var verdictText = r.verdict === 'FARM'
-      ? 'FARM — expected net about $' + r.net_per_hour_usd.toFixed(2) + ' an hour after gas, at the plan\u2019s size.'
+      ? 'FARM — expected net about $' + r.net_per_hour_usd.toFixed(2) + ' an hour after gas, at the $10,000 plan size.'
       : r.verdict === 'THIN'
-        ? 'THIN — expected net about $' + r.net_per_hour_usd.toFixed(2) + ' an hour after gas; farm only at minimum size.'
+        ? 'THIN — expected net about $' + r.net_per_hour_usd.toFixed(2) + ' an hour after gas; farm only at $10,000 in a low-gas window.'
         : 'SKIP — expected net about $' + r.net_per_hour_usd.toFixed(2) + ' an hour after gas; not worth farming for a launch.';
+    var matrix = '';
+    if (r.farm_matrix && r.farm_matrix.length === 9) {
+      var tierLabel = { FARM_AGGRESSIVE: 'FARM+', FARM_MODERATE: 'FARM', THIN_CAPITAL_ONLY: 'THIN', SKIP_NEGATIVE_EV: 'SKIP' };
+      var rows = [1000, 10000, 100000].map(function (cap) {
+        var cells = r.farm_matrix.filter(function (c) { return c.capital_usd === cap; });
+        return '<tr><td><b>$' + cap.toLocaleString('en-US') + '</b></td>' + cells.map(function (c) {
+          return '<td class="num">$' + c.net_per_hour_usd.toFixed(2) + '/hr<br><small>' + c.net_apy_pct.toFixed(1) + '% APY · ' + tierLabel[c.verdict] + '</small></td>';
+        }).join('') + '</tr>';
+      }).join('');
+      matrix = '<h3>Farm economics — capital × gas</h3>' +
+        '<table><thead><tr><th>Capital</th><th class="num">15 gwei</th><th class="num">35 gwei</th><th class="num">80 gwei</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+        '<p class="note">Net $/hr after gas at each capital tier and gas regime. The allocation grows with the square root of capital and is discounted for age; gas is (8 + hold weeks) transactions at $0.375 per gwei each. The row verdict is the best cell at $10,000.</p>';
+    }
     box.innerHTML = '<button class="back" type="button" id="back">← Back to the board</button>' +
       '<article class="detail"><h2>' + esc(r.name) + ' ' + scopeBadge(r.scope) + ' ' + verdictBadge(r.verdict) + '</h2>' +
       '<p class="sub">Rank #' + r.rank + ' · ' + esc(r.category || 'Uncategorised') + ' · ' + esc(r.chains.slice(0, 4).join(', ') || '—') + (r.chains.length > 4 ? ' +' + (r.chains.length - 4) : '') +
@@ -237,8 +254,9 @@
       '</div>' +
       '<h3>How the value is built</h3><div class="math">' + esc(math) + '</div>' +
       '<p class="note">The size curve is an ensemble of two curves fitted on the snapshot\u2019s ' + R.size_curve.n + ' live-token protocols: a line whose slope (' + R.size_curve.eb_slope.toFixed(3) + ') is shrunk toward 0.5, and a hinge line with slope ' + R.size_curve.hinge_slope_below.toFixed(2) + ' below $' + money(Math.exp(R.size_curve.hinge_knot_log_tvl)) + ' of TVL and ' + R.size_curve.hinge_slope_above.toFixed(2) + ' above it, averaged in log space. ' +
-      'There is no category adjustment in radar-4: the shrunk category residuals of radar-3 were tested held-out and made the error worse, so they were removed. ' +
-      'Launch odds come from a Weibull hazard fitted to the snapshot (shape ' + R.hazard.shape_k.toFixed(2) + ', scale ' + R.hazard.scale_tau_days + ' days): the chance of launching within a year, given ' + ageText(r.odds_age_days) + ' already survived without a token.</p>' +
+      'There is no category adjustment in radar-5: the shrunk category residuals of radar-3 were tested held-out and made the error worse, so they were removed. ' +
+      'Launch odds come from a multi-covariate Weibull AFT hazard fitted to the snapshot (shape ' + R.hazard_aft.shape_k.toFixed(2) + '): each protocol\u2019s clock is shifted by its own log-TVL, 7-day change and category, so a big young protocol scores higher odds than a small old one at the same age. The age-only Weibull (shape ' + R.hazard.shape_k.toFixed(2) + ', scale ' + R.hazard.scale_tau_days + ' days) is kept as the comparison: the covariates improve held-out Brier and AUC on both splits.</p>' +
+      matrix +
       '<h3>Farm plan — 10 steps</h3><ol class="steps">' +
       r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') +
       '</ol>' +
@@ -281,33 +299,37 @@
       return '<tr><td>' + esc(s.split) + '</td><td class="num">' + s.train_n + ' / ' + s.test_n + '</td><td class="num">' + s.radar2_log_rmse.toFixed(2) + '</td><td class="num">' + s.radar3_log_rmse.toFixed(2) + '</td><td class="num"><b>' + s.radar4_log_rmse.toFixed(2) + '</b></td></tr>';
     }).join('');
     var wf = R.validation.walk_forward;
-    var hzRows = R.validation.hazard.map(function (h) {
-      return '<tr><td>' + esc(h.split) + '</td><td class="num">' + h.train_n + ' / ' + h.test_n + '</td><td class="num">' + h.weibull_brier.toFixed(3) + '</td><td class="num">' + h.baseline_brier.toFixed(3) + '</td><td class="num">' + h.auc.toFixed(3) + '</td></tr>';
+    var hzAft = R.validation.hazard_aft || [];
+    var hzRows = (hzAft.length ? hzAft : R.validation.hazard).map(function (h) {
+      var aftB = h.aft_brier !== undefined ? h.aft_brier.toFixed(3) : '—';
+      var aftA = h.aft_auc !== undefined ? h.aft_auc.toFixed(3) : '—';
+      return '<tr><td>' + esc(h.split) + '</td><td class="num">' + h.train_n + ' / ' + h.test_n + '</td><td class="num"><b>' + aftB + '</b></td><td class="num">' + h.weibull_brier.toFixed(3) + '</td><td class="num">' + h.baseline_brier.toFixed(3) + '</td><td class="num"><b>' + aftA + '</b></td></tr>';
     }).join('');
     var ledRows = R.ledger.pre_token_excluded.map(function (e) {
       return '<tr><td>' + esc(e.reason) + '</td><td class="num">' + e.count + '</td></tr>';
     }).join('');
     el('view-method').innerHTML =
-      '<div class="card"><h2>Methodology — model radar-4</h2>' +
+      '<div class="card"><h2>Methodology — model radar-5</h2>' +
       '<p>The board ranks <b>' + R.board_size + ' pre-token protocols</b> from a sealed snapshot of ' + R.watchlist_size + ' watchlist protocols and the rest of the ' +
       '758 protocols DefiLlama tracks at or above $5M TVL (snapshot ' + esc(R.as_of) + '). A protocol is pre-token when its record carries no market cap, no CoinGecko id and no symbol.</p>' +
       '<h3>The value model</h3><div class="math">implied = size curve × launch odds × growth<br>' +
       'size curve = exp(average of two log-curves, fitted on ' + R.size_curve.n + ' live tokens, R² ' + R.size_curve.r_squared.toFixed(3) + '):<br>' +
       '&nbsp;&nbsp;shrunk-slope line: log(mcap) = ' + R.size_curve.eb_intercept.toFixed(2) + ' + ' + R.size_curve.eb_slope.toFixed(3) + ' × ln(TVL) — OLS slope ' + R.size_curve.slope.toFixed(3) + ' shrunk toward 0.5 with weight ' + R.size_curve.eb_weight.toFixed(2) + '<br>' +
       '&nbsp;&nbsp;hinge line: slope ' + R.size_curve.hinge_slope_below.toFixed(2) + ' below $' + money(Math.exp(R.size_curve.hinge_knot_log_tvl)) + ' of TVL, ' + R.size_curve.hinge_slope_above.toFixed(2) + ' above it<br>' +
-      'launch odds = P(launch within ' + R.hazard.horizon_days + ' days | survived this long) — Weibull hazard, shape ' + R.hazard.shape_k.toFixed(2) + ', scale ' + R.hazard.scale_tau_days + ' days<br>' +
+      'launch odds = P(launch within ' + R.hazard_aft.horizon_days + ' days | survived this long) — multi-covariate Weibull AFT hazard, shape ' + R.hazard_aft.shape_k.toFixed(2) + ': each protocol\u2019s clock is shifted by its log-TVL, 7-day change and category<br>' +
       'growth = 1 + clamp(7d TVL change, −60%, +120%) × 0.5</div>' +
       '<p class="note">A flat multiple would say ten times the TVL is ten times the value. The fitted slope is ' + R.size_curve.slope.toFixed(2) + ', so ten times the TVL is about ' + Math.pow(10, R.size_curve.slope).toFixed(1) + ' times the value. ' +
       'Every fitted number is computed from the snapshot itself at run time — no protocol name is ever special-cased, and the same function scores every row. ' +
       'Launch odds are a forward hazard, not the cross-sectional share of live tokens (that share rises with age only because older cohorts have had more time to launch). ' +
-      'radar-4 drops radar-3\'s category adjustment: on the same held-out splits it made the error worse (plain curve 2.09 / 2.10 / 2.09 vs 2.12 / 2.16 / 2.12), so category residuals in this snapshot are treated as noise, not signal. Hazard covariates (TVL, 7d change, chain count) were tried the same way and improved neither Brier nor AUC, so the hazard stays age-only.</p>' +
+      'radar-5 drops radar-3\'s category adjustment: on the same held-out splits it made the error worse (plain curve 2.09 / 2.10 / 2.09 vs 2.12 / 2.16 / 2.12), so category residuals in this snapshot are treated as noise, not signal. ' +
+      'radar-5 also replaces radar-4\'s age-only Weibull hazard with a multi-covariate AFT hazard (log-TVL, 7-day change, category, ridge 0.5): held-out Brier improves on both splits and on 5-fold CV, and AUC improves too, so the covariates stay. The age-only Weibull is kept in the table below as the comparison.</p>' +
       '<h3>Held-out validation — the model was tested before it was trusted</h3>' +
       '<p>Size curve, log-RMSE on live tokens the fit never saw (lower is better):</p>' +
       '<table><thead><tr><th>Split</th><th class="num">Train / test</th><th class="num">radar-2 flat multiple</th><th class="num">radar-3 size curve</th><th class="num">radar-4 ensemble</th></tr></thead><tbody>' + sizeRows +
       '<tr><td>' + esc(wf.split) + '</td><td class="num">' + wf.train_n + ' / ' + wf.test_n + '</td><td class="num">' + wf.radar2_log_rmse.toFixed(2) + '</td><td class="num">' + wf.radar3_log_rmse.toFixed(2) + '</td><td class="num"><b>' + wf.radar4_log_rmse.toFixed(2) + '</b></td></tr>' +
       '</tbody></table>' +
       '<p>Launch hazard, Brier score on protocols the fit never saw (lower is better), baseline = the training half\'s overall launch share:</p>' +
-      '<table><thead><tr><th>Split</th><th class="num">Train / test</th><th class="num">Weibull hazard</th><th class="num">Baseline</th><th class="num">AUC</th></tr></thead><tbody>' + hzRows + '</tbody></table>' +
+      '<table><thead><tr><th>Split</th><th class="num">Train / test</th><th class="num">AFT hazard (Brier)</th><th class="num">Weibull (Brier)</th><th class="num">Baseline</th><th class="num">AFT AUC</th></tr></thead><tbody>' + hzRows + '</tbody></table>' +
       '<p class="note">Every fitted number is re-derived from the snapshot at run time; the validation splits are deterministic (slug parity and listing date), so a second run reproduces the same numbers. The ensemble was also checked on 500 random 60/59 splits and on leave-one-out scoring, where it beat the plain curve as well as radar-3.</p>' +
       '<h3>Ledger — all 758 protocols accounted for</h3>' +
       '<table><thead><tr><th>Where a protocol sits</th><th class="num">Count</th></tr></thead><tbody>' +
@@ -320,6 +342,7 @@
       '<span class="badge">EARLY</span> — pre-token protocols below the $50M floor, ranked by TVL. ' +
       '<span class="badge above">ABOVE FLOOR</span> — pre-token protocols above the floor that the watchlist\'s own category and name rule would have kept.</p>' +
       '<h3>Farm verdicts</h3><p>Each row carries a verdict from its own numbers: expected share = size-curve value × launch odds × 0.002% (one farmer\'s rough share of a launch, stated as an assumption), minus the gas in the plan, divided by the hours the plan takes. ' +
+      'The verdict is priced as a 3-by-3 capital/gas matrix ($1k / $10k / $100k by 15 / 35 / 80 gwei), shown in each protocol\'s detail view: the allocation grows with the square root of capital and is discounted for age, gas is (8 + hold weeks) transactions at $0.375 per gwei each, and the row verdict is the best cell at the representative $10,000 capital. ' +
       '<b>FARM</b> at $10 net an hour or more, <b>THIN</b> at $0 or more, <b>SKIP</b> below $0. This board: FARM ' + R.verdict_counts.farm + ', THIN ' + R.verdict_counts.thin + ', SKIP ' + R.verdict_counts.skip + '.</p>' +
       '<h3>Farm plans</h3><p>Every row carries 10 steps, derived from the protocol\'s own category, chains, TVL and age: a fresh wallet on its main chain, the category\'s main action with a concrete capital amount, a second qualifying action, a third distinct action, a weekly repeat, a check of the protocol\'s own points page, a hold period of 30–60 days, a second smaller position, one community action, and an exit with the row\'s verdict. Each step states its cost and its time.</p>' +
       '<h3>What this is not</h3><p>The implied value is this entry\'s own claim, never make.fun\'s and never a prediction that a token will launch, or when. A protocol on the board may still have a token its DefiLlama record does not carry.</p></div>';

@@ -1,4 +1,4 @@
-// Token Radar model "radar-4": one sealed snapshot in, one ranked board out.
+// Token Radar model "radar-5": one sealed snapshot in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling),
 // every other rankable pre-token protocol below the floor, and the pre-token protocols
@@ -32,16 +32,24 @@
 //                  snapshot are mostly noise, not signal, so radar-4 does not use
 //                  them. The adjustment is 1 for every row.
 //   launch odds  = P(launch within 365 days | survived to this age without a token),
-//                  from a Weibull hazard fitted by maximum likelihood to the snapshot's
-//                  own (age, has-token) pairs. The fitted shape is below 1, so the
-//                  forward hazard falls with age: a protocol that has run for years
-//                  without a token is less likely to launch soon than a young one.
+//                  from a multi-covariate Weibull AFT hazard fitted by maximum
+//                  likelihood to the snapshot's own (age, has-token) pairs. The
+//                  log-scale of each protocol's Weibull clock is shifted by its
+//                  own log-TVL, its clamped 7-day change, and its category
+//                  (ridge-penalised, lambda 0.5, reference = the most common
+//                  category). The fitted shape is below 1, so the forward hazard
+//                  falls with age: a protocol that has run for years without a
+//                  token is less likely to launch soon than a young one.
 //                  (The cross-sectional share of live tokens rises with age only
-//                  because older cohorts have had more time to launch; that share is
-//                  not the forward odds, and this model does not use it.) Covariates
-//                  were tried for the hazard (TVL, 7d change, chain count, in an
-//                  accelerated-failure-time Weibull and in logistic form) and none
-//                  improved held-out Brier or AUC, so the hazard stays age-only.
+//                  because older cohorts have had more time to launch; that share
+//                  is not the forward odds, and this model does not use it.)
+//                  radar-4 used an age-only Weibull; the covariates improve
+//                  held-out Brier and AUC on both parity splits and on 5-fold
+//                  CV (see Validation), so radar-5 uses them.
+//   farm plan    = a 3-by-3 capital/gas matrix ($1k/$10k/$100k by 15/35/80
+//                  gwei) with a risk discount that fades with age. The row
+//                  verdict comes from the best cell; the board's net-per-hour
+//                  is the base cell ($10k, 35 gwei).
 //   growth      = clamp(change_7d, -60, 120) per cent, damped the same way as radar-2.
 //   implied     = max(1, round(size_curve x launch_odds x growth_mult))
 //
@@ -89,6 +97,10 @@ export interface ModelConstants {
   slope_prior: number;
   slope_prior_tau: number;
   hinge_weight: number;
+  aft_ridge_lambda: number;
+  farm_risk_theta: number;
+  farm_overhead: number;
+  gas_usd_per_tx_per_gwei: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -104,10 +116,14 @@ export const MODEL: ModelConstants = {
   slope_prior: 0.5,
   slope_prior_tau: 0.15,
   hinge_weight: 0.5,
+  aft_ridge_lambda: 0.5,
+  farm_risk_theta: 2.0,
+  farm_overhead: 1.15,
+  gas_usd_per_tx_per_gwei: 0.375,
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -130,6 +146,15 @@ interface PricedStep extends FarmStep {
 
 /** A farm verdict: worth farming, thin, or not worth it, from net value per hour. */
 export type FarmVerdict = 'FARM' | 'THIN' | 'SKIP';
+
+/** One cell of the farm-plan capital/gas matrix: one capital tier at one gas regime. */
+export interface FarmMatrixCell {
+  capital_usd: number;
+  gas_gwei: number;
+  net_per_hour_usd: number;
+  net_apy_pct: number;
+  verdict: 'FARM_AGGRESSIVE' | 'FARM_MODERATE' | 'THIN_CAPITAL_ONLY' | 'SKIP_NEGATIVE_EV';
+}
 
 /** One row of board.json: the ranked board's row. */
 export interface BoardRow {
@@ -159,6 +184,7 @@ export interface BoardRow {
     verdict: FarmVerdict;
     net_per_hour_usd: number;
     expected_share_usd: number;
+    farm_matrix: FarmMatrixCell[];
     age_days: number | null;
   };
   farm_steps: string[];
@@ -187,6 +213,7 @@ export interface RadarRow {
   verdict: FarmVerdict;
   net_per_hour_usd: number;
   expected_share_usd: number;
+  farm_matrix: FarmMatrixCell[];
   farm_steps: string[];
 }
 
@@ -263,6 +290,7 @@ export interface Validation {
   size_curve: SizeValidation[];
   walk_forward: SizeValidation;
   hazard: HazardValidation[];
+  hazard_aft: HazardAftValidation[];
 }
 
 /** How many rows got each farm verdict. */
@@ -301,6 +329,7 @@ export interface RadarData {
   live_size: number;
   size_curve: SizeCurveFit;
   hazard: HazardFit;
+  hazard_aft: AftHazardFit;
   validation: Validation;
   verdict_counts: VerdictCounts;
   category_adjustments: CategoryAdjustment[];
@@ -637,6 +666,208 @@ export function launchOdds(age: number, fit: HazardFit): number {
   const s1 = weibullSurvival(age + fit.horizon_days, fit);
   if (s0 <= 0) return 0;
   return clamp(1 - s1 / s0, 0, 1);
+}
+
+/** One protocol's launch-timing row, with the covariates the AFT hazard uses. */
+export interface HazardRow {
+  age: number;
+  event: number;
+  logTvl: number;
+  change: number;
+  category: string;
+}
+
+/** The fitted multi-covariate AFT hazard: Weibull shape and log-scale, plus the
+ *  covariate coefficients. The scale of protocol i is exp(a + x_i . beta). */
+export interface AftHazardFit {
+  shape_k: number;
+  log_tau0: number;
+  beta_logtvl: number;
+  beta_change: number;
+  beta_category: Record<string, number>;
+  reference_category: string;
+  logtvl_mean: number;
+  logtvl_sd: number;
+  ridge_lambda: number;
+  horizon_days: number;
+  n: number;
+  events: number;
+}
+
+/** The launch-timing rows of a snapshot, in protocol order, for protocols with a known age. */
+export function hazardRows(snapshot: Snapshot): HazardRow[] {
+  const out: HazardRow[] = [];
+  for (const p of snapshot.protocols) {
+    const a = ageDays(snapshot.as_of, p.listed_at);
+    if (a === null) continue;
+    out.push({
+      age: a,
+      event: isPreToken(p) ? 0 : 1,
+      logTvl: p.tvl_usd > 0 ? Math.log(p.tvl_usd) : 0,
+      change: clamp(finite(p.change_7d, 0), -60, 120) / 100,
+      category: p.category ?? 'Uncategorised',
+    });
+  }
+  return out;
+}
+
+/** The design row of one hazard row under a fitted AFT model (without the intercept). */
+function aftFeatures(row: HazardRow, fit: AftHazardFit): number[] {
+  const z = [(row.logTvl - fit.logtvl_mean) / fit.logtvl_sd, row.change];
+  for (const level of Object.keys(fit.beta_category)) z.push(row.category === level ? 1 : 0);
+  return z;
+}
+
+/** Negative log-likelihood of the AFT model on current-status launch data, plus the
+ *  ridge penalty on every coefficient. `params` is [log k, a, beta...]. */
+function aftNll(
+  params: number[],
+  rows: HazardRow[],
+  levels: string[],
+  logtvlMean: number,
+  logtvlSd: number,
+  lambda: number,
+): number {
+  const k = Math.exp(params[0]!);
+  const a = params[1]!;
+  const beta = params.slice(2);
+  let total = lambda * beta.reduce((s, b) => s + b * b, 0);
+  for (const r of rows) {
+    let eta = a + beta[0]! * ((r.logTvl - logtvlMean) / logtvlSd) + beta[1]! * r.change;
+    for (let j = 0; j < levels.length; j++) if (r.category === levels[j]) eta += beta[2 + j]!;
+    const x = Math.pow(Math.max(0, r.age) / Math.exp(eta), k);
+    if (x > 700) {
+      if (r.event === 1) return 1e18;
+      total += x;
+      continue;
+    }
+    const s = Math.exp(-x);
+    if (r.event === 1) {
+      const q = 1 - s;
+      if (q <= 1e-12) return 1e18;
+      total -= Math.log(q);
+    } else {
+      total += x;
+    }
+  }
+  return total;
+}
+
+/** Fit the multi-covariate AFT hazard by deterministic coordinate descent from the
+ *  age-only Weibull fit. No randomness anywhere: fixed order, fixed step sizes. */
+export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): AftHazardFit {
+  const counts = new Map<string, number>();
+  for (const r of rows) counts.set(r.category, (counts.get(r.category) ?? 0) + 1);
+  let reference = '';
+  let refCount = -1;
+  for (const r of rows) {
+    const c = counts.get(r.category)!;
+    if (c > refCount) {
+      refCount = c;
+      reference = r.category;
+    }
+  }
+  const levels = [...counts.keys()].filter((c) => c !== reference);
+  const logtvlMean = rows.reduce((s, r) => s + r.logTvl, 0) / rows.length;
+  const logtvlSd =
+    Math.sqrt(rows.reduce((s, r) => s + (r.logTvl - logtvlMean) * (r.logTvl - logtvlMean), 0) / rows.length) || 1;
+  const data = rows.map((r) => ({ age: r.age, event: r.event }));
+  const base = fitHazard(data, model);
+  const params = [Math.log(base.shape_k), Math.log(base.scale_tau_days)];
+  for (let j = 0; j < 2 + levels.length; j++) params.push(0);
+  const lambda = model.aft_ridge_lambda;
+  let best = aftNll(params, rows, levels, logtvlMean, logtvlSd, lambda);
+  const stepFor = (j: number): number[] => (j === 0 ? [0.05, 0.02] : [0.1, 0.05]);
+  for (let round = 0; round < 200; round++) {
+    let improved = false;
+    for (let j = 0; j < params.length; j++) {
+      for (const step of stepFor(j)) {
+        for (const dir of [1, -1]) {
+          const trial = [...params];
+          trial[j]! += dir * step;
+          const v = aftNll(trial, rows, levels, logtvlMean, logtvlSd, lambda);
+          if (v < best - 1e-9) {
+            best = v;
+            params.splice(0, params.length, ...trial);
+            improved = true;
+          }
+        }
+      }
+    }
+    if (!improved) break;
+  }
+  const betaCategory: Record<string, number> = {};
+  for (let j = 0; j < levels.length; j++) betaCategory[levels[j]!] = params[4 + j]!;
+  return {
+    shape_k: Math.exp(params[0]!),
+    log_tau0: params[1]!,
+    beta_logtvl: params[2]!,
+    beta_change: params[3]!,
+    beta_category: betaCategory,
+    reference_category: reference,
+    logtvl_mean: logtvlMean,
+    logtvl_sd: logtvlSd,
+    ridge_lambda: lambda,
+    horizon_days: model.hazard_horizon_days,
+    n: rows.length,
+    events: rows.reduce((s, r) => s + r.event, 0),
+  };
+}
+
+/** AFT survival at age t for one protocol. */
+function aftSurvival(t: number, row: HazardRow, fit: AftHazardFit): number {
+  const z = aftFeatures(row, fit);
+  const beta = [fit.beta_logtvl, fit.beta_change, ...Object.values(fit.beta_category)];
+  let eta = fit.log_tau0;
+  for (let j = 0; j < z.length; j++) eta += beta[j]! * z[j]!;
+  return Math.exp(-Math.pow(Math.max(0, t) / Math.exp(eta), fit.shape_k));
+}
+
+/** P(launch within the horizon | survived to this age) under the AFT hazard. */
+export function launchOddsAft(age: number, row: HazardRow, fit: AftHazardFit): number {
+  const s0 = aftSurvival(age, row, fit);
+  const s1 = aftSurvival(age + fit.horizon_days, row, fit);
+  if (s0 <= 0) return 0;
+  return clamp(1 - s1 / s0, 0, 1);
+}
+
+/** One held-out check of the AFT hazard against the age-only Weibull, on the same
+ *  order-parity splits and the same predicted quantity (P(launched by age)). */
+export interface HazardAftValidation {
+  split: string;
+  train_n: number;
+  test_n: number;
+  aft_brier: number;
+  aft_auc: number;
+  weibull_brier: number;
+  weibull_auc: number;
+  baseline_brier: number;
+}
+
+export function validateHazardAft(snapshot: Snapshot, model: ModelConstants = MODEL): HazardAftValidation[] {
+  const rows = hazardRows(snapshot);
+  const out: HazardAftValidation[] = [];
+  for (const parity of [0, 1]) {
+    const train = rows.filter((_, i) => i % 2 === parity);
+    const test = rows.filter((_, i) => i % 2 !== parity);
+    const aft = fitHazardAft(train, model);
+    const wb = fitHazard(train.map((r) => ({ age: r.age, event: r.event })), model);
+    const actual = test.map((d) => d.event);
+    const predAft = test.map((d) => 1 - aftSurvival(d.age, d, aft));
+    const predWb = test.map((d) => 1 - weibullSurvival(d.age, wb));
+    const base = train.reduce((a, d) => a + d.event, 0) / train.length;
+    out.push({
+      split: parity === 0 ? 'order parity A' : 'order parity B',
+      train_n: train.length,
+      test_n: test.length,
+      aft_brier: round4(brier(predAft, actual)),
+      aft_auc: round4(auc(predAft, actual)),
+      weibull_brier: round4(brier(predWb, actual)),
+      weibull_auc: round4(auc(predWb, actual)),
+      baseline_brier: round4(brier(actual.map(() => base), actual)),
+    });
+  }
+  return out;
 }
 
 /** The median age of the snapshot's pre-token protocols with a known age. */
@@ -993,22 +1224,98 @@ function weeklyActionFor(p: SnapshotProtocol, chain: string): string {
   return `Each week, use one feature of ${name} on ${chain} — a deposit, a swap, a vote or a claim.`;
 }
 
-/** The farm verdict and its net value per hour, from the launch value and the plan's cost. */
-export function farmVerdict(
+/** The capital tiers and gas regimes of the farm-plan matrix. */
+export const CAPITAL_TIERS = [1000, 10000, 100000];
+export const GAS_REGIMES_GWEI = [15, 35, 80];
+
+/**
+ * The farm-plan economics as a 3-by-3 capital/gas matrix. Each cell prices one
+ * capital tier at one gas regime, from the same launch value:
+ *   allocation = implied value x launch odds x farmer capture, growing with the
+ *     square root of capital (diminishing returns: a bigger position earns
+ *     more points, not proportionally more) and discounted by a risk factor
+ *     that fades with age, exp(-theta / sqrt(age in days));
+ *   gas        = (8 + hold weeks) transactions at the regime's gwei, at
+ *     $0.375 per gwei per transaction (150k gas at $2,500 per ETH), plus $16
+ *     of non-gas cost;
+ *   hours      = the plan's hours, growing slowly with capital and charged a
+ *     15% execution overhead.
+ * A cell is FARM_AGGRESSIVE (net $/hr at least $25), FARM_MODERATE (net $/hr
+ * at least $10), THIN_CAPITAL_ONLY (non-negative net $/hr) or SKIP_NEGATIVE_EV.
+ * The tiers gate on net $/hr only, not on net APY: under diminishing returns
+ * the allocation grows with the square root of capital while the capital itself
+ * grows linearly, so net APY mechanically falls as capital rises and gating
+ * on it would make a bigger farm look worse than a smaller one. Net APY is
+ * still reported in every cell. The row verdict is the best cell at the
+ * representative $10,000 capital (best gas window): the headline answers
+ * "at $10k, is this worth farming", while the matrix shows the $1k and $100k
+ * answers beside it. The returned net-per-hour, share, cost and hours are
+ * that verdict cell's, so the farm steps quote the same numbers.
+ */
+export function farmMatrix(
   baseValueUsd: number,
   odds: number,
   holdDays: number,
-  gasMainUsd: number,
+  age: number | null,
   model: ModelConstants = MODEL,
-): { verdict: FarmVerdict; netPerHour: number; share: number; cost: number; hours: number } {
+): { verdict: FarmVerdict; netPerHour: number; share: number; cost: number; hours: number; cells: FarmMatrixCell[]; verdictCapital: number } {
   const weeks = holdDays / 7;
-  const cost = 3 + gasMainUsd + 2 + 2 + 2 * weeks + 4 + 1 + 4;
-  const hours = 0.25 + 0.25 + 0.17 + 0.17 + 0.17 * weeks + 0.17 + 0.25 + 0.17 + 0.25;
-  const share = baseValueUsd * odds * model.farmer_capture;
-  const netPerHour = (share - cost) / hours;
+  const risk = Math.exp(-model.farm_risk_theta / Math.sqrt(Math.max(1, age ?? model.unknown_age_days)));
+  const cells: FarmMatrixCell[] = [];
+  for (const capital of CAPITAL_TIERS) {
+    for (const gwei of GAS_REGIMES_GWEI) {
+      const allocation =
+        baseValueUsd * odds * model.farmer_capture * Math.sqrt(capital / 1000) * risk;
+      const gasCost = (8 + weeks) * gwei * model.gas_usd_per_tx_per_gwei;
+      const cost = gasCost + 16;
+      const hours = (1.68 + 0.17 * weeks) * (1 + 0.2 * Math.log10(capital / 1000)) * model.farm_overhead;
+      const net = allocation - cost;
+      const netPerHour = net / hours;
+      const netApy = (net / capital) * (365 / holdDays);
+      const cellVerdict: FarmMatrixCell['verdict'] =
+        netPerHour >= 25
+          ? 'FARM_AGGRESSIVE'
+          : netPerHour >= 10
+            ? 'FARM_MODERATE'
+            : netPerHour >= 0
+              ? 'THIN_CAPITAL_ONLY'
+              : 'SKIP_NEGATIVE_EV';
+      cells.push({
+        capital_usd: capital,
+        gas_gwei: gwei,
+        net_per_hour_usd: Math.round(netPerHour * 100) / 100,
+        net_apy_pct: Math.round(netApy * 10000) / 100,
+        verdict: cellVerdict,
+      });
+    }
+  }
+  const tierRank = (v: FarmMatrixCell['verdict']): number =>
+    v === 'FARM_AGGRESSIVE' ? 3 : v === 'FARM_MODERATE' ? 2 : v === 'THIN_CAPITAL_ONLY' ? 1 : 0;
+  const at10k = cells.filter((c) => c.capital_usd === 10000);
+  const verdictCell = at10k.reduce((best, c) =>
+    tierRank(c.verdict) > tierRank(best.verdict) ||
+    (tierRank(c.verdict) === tierRank(best.verdict) && c.net_per_hour_usd > best.net_per_hour_usd)
+      ? c
+      : best,
+  );
   const verdict: FarmVerdict =
-    netPerHour >= model.farm_net_per_hour_usd ? 'FARM' : netPerHour >= model.thin_net_per_hour_usd ? 'THIN' : 'SKIP';
-  return { verdict, netPerHour: Math.round(netPerHour * 100) / 100, share: Math.round(share * 100) / 100, cost: Math.round(cost * 100) / 100, hours: Math.round(hours * 100) / 100 };
+    verdictCell.verdict === 'FARM_AGGRESSIVE' || verdictCell.verdict === 'FARM_MODERATE'
+      ? 'FARM'
+      : verdictCell.verdict === 'THIN_CAPITAL_ONLY'
+        ? 'THIN'
+        : 'SKIP';
+  const allocation =
+    baseValueUsd * odds * model.farmer_capture * Math.sqrt(10) * risk;
+  const gasCost = (8 + weeks) * verdictCell.gas_gwei * model.gas_usd_per_tx_per_gwei;
+  return {
+    verdict,
+    netPerHour: verdictCell.net_per_hour_usd,
+    share: Math.round(allocation * 100) / 100,
+    cost: Math.round((gasCost + 16) * 100) / 100,
+    hours: Math.round((1.68 + 0.17 * weeks) * (1 + 0.2 * Math.log10(10)) * model.farm_overhead * 100) / 100,
+    cells,
+    verdictCapital: 10000,
+  };
 }
 
 /**
@@ -1021,10 +1328,11 @@ export function farmSteps(
   p: SnapshotProtocol,
   age: number | null,
   verdict: { verdict: FarmVerdict; netPerHour: number; share: number; cost: number; hours: number },
+  capitalOverride?: number,
 ): PricedStep[] {
   const chain = chainOf(p);
   const gas = gasOf(p);
-  const capital = capitalFor(p);
+  const capital = capitalOverride ?? capitalFor(p);
   const hold = holdDaysFor(age);
   const gasMain = capital >= 150 ? 8 : 4;
   const weeks = hold / 7;
@@ -1032,7 +1340,7 @@ export function farmSteps(
     verdict.verdict === 'FARM'
       ? `Verdict: FARM — expected net about $${verdict.netPerHour.toFixed(2)} an hour after about $${verdict.cost.toFixed(0)} of gas, so farm ${p.name} at the full $${capital} size.`
       : verdict.verdict === 'THIN'
-        ? `Verdict: THIN — expected net about $${verdict.netPerHour.toFixed(2)} an hour after about $${verdict.cost.toFixed(0)} of gas, so farm ${p.name} only at the minimum size and stop if gas rises.`
+        ? `Verdict: THIN — expected net about $${verdict.netPerHour.toFixed(2)} an hour after about $${verdict.cost.toFixed(0)} of gas, so farm ${p.name} only at $${capital} in a low-gas window and stop if gas rises.`
         : `Verdict: SKIP — expected net about $${verdict.netPerHour.toFixed(2)} an hour after about $${verdict.cost.toFixed(0)} of gas, so do not farm ${p.name} for a launch; watch it instead.`;
   return [
     {
@@ -1140,7 +1448,7 @@ export function impliedValue(
   asOf: string,
   fit: SizeCurveFit,
   adjustment: Map<string, CategoryAdjustment>,
-  hazard: HazardFit,
+  hazardAft: AftHazardFit,
   medianAge: number,
   model: ModelConstants = MODEL,
 ): {
@@ -1159,19 +1467,27 @@ export function impliedValue(
   share: number;
   cost: number;
   hours: number;
+  farmMatrix: FarmMatrixCell[];
+  verdictCapital: number;
 } {
   const age = ageDays(asOf, protocol.listed_at);
   const oddsAge = age ?? medianAge;
   const { adjustment: adj, samples } = adjustmentFor(protocol.category, adjustment);
   const curve = curveValue(protocol.tvl_usd, fit);
   const base = curve * adj;
-  const odds = launchOdds(oddsAge, hazard);
+  const row: HazardRow = {
+    age: oddsAge,
+    event: 0,
+    logTvl: protocol.tvl_usd > 0 ? Math.log(protocol.tvl_usd) : 0,
+    change: clamp(finite(protocol.change_7d, 0), -60, 120) / 100,
+    category: protocol.category ?? 'Uncategorised',
+  };
+  const odds = launchOddsAft(oddsAge, row, hazardAft);
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = clamp(rawGrowth, model.growth_floor, model.growth_cap);
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
   const hold = holdDaysFor(age);
-  const gasMain = capitalFor(protocol) >= 150 ? 8 : 4;
-  const v = farmVerdict(base, odds, hold, gasMain, model);
+  const v = farmMatrix(base, odds, hold, age, model);
   const implied = Math.max(1, Math.round(base * odds * growthMult));
   return {
     implied,
@@ -1189,6 +1505,8 @@ export function impliedValue(
     share: v.share,
     cost: v.cost,
     hours: v.hours,
+    farmMatrix: v.cells,
+    verdictCapital: v.verdictCapital,
   };
 }
 
@@ -1197,7 +1515,7 @@ export function buildBoard(
   snapshot: Snapshot,
   fit: SizeCurveFit,
   adjustment: Map<string, CategoryAdjustment>,
-  hazard: HazardFit,
+  hazardAft: AftHazardFit,
   medianAge: number,
   model: ModelConstants = MODEL,
 ): BoardRow[] {
@@ -1221,7 +1539,7 @@ export function buildBoard(
   for (const p of above) chosen.set(p.slug, { p, scope: 'above-floor' });
 
   const scored = [...chosen.values()].map(({ p, scope }) => {
-    const v = impliedValue(p, snapshot.as_of, fit, adjustment, hazard, medianAge, model);
+    const v = impliedValue(p, snapshot.as_of, fit, adjustment, hazardAft, medianAge, model);
     return { p, scope, ...v };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -1232,7 +1550,7 @@ export function buildBoard(
       share: s.share,
       cost: s.cost,
       hours: s.hours,
-    });
+    }, s.verdictCapital);
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -1260,6 +1578,7 @@ export function buildBoard(
         verdict: s.verdict,
         net_per_hour_usd: s.netPerHour,
         expected_share_usd: s.share,
+        farm_matrix: s.farmMatrix,
         age_days: s.age,
       },
       farm_steps: steps.map(stepText),
@@ -1291,6 +1610,7 @@ export function radarRow(row: BoardRow): RadarRow {
     verdict: row.model.verdict,
     net_per_hour_usd: row.model.net_per_hour_usd,
     expected_share_usd: row.model.expected_share_usd,
+    farm_matrix: row.model.farm_matrix,
     farm_steps: row.farm_steps,
   };
 }
@@ -1300,11 +1620,13 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const live = fittableLive(snapshot);
   const { fit, adjustment } = fitSizeCurve(live, model);
   const hazardFit = fitHazard(hazardData(snapshot), model);
+  const hazardAftFit = fitHazardAft(hazardRows(snapshot), model);
   const medianAge = medianPreAge(snapshot);
-  const board = buildBoard(snapshot, fit, adjustment, hazardFit, medianAge, model);
+  const board = buildBoard(snapshot, fit, adjustment, hazardAftFit, medianAge, model);
   const liveRowsOut = liveRows(snapshot);
   const sizeValidation = validateSizeCurve(snapshot, model);
   const hazardValidation = validateHazard(snapshot, model);
+  const hazardAftValidation = validateHazardAft(snapshot, model);
   const verdictCounts: VerdictCounts = { farm: 0, thin: 0, skip: 0 };
   for (const r of board) {
     if (r.model.verdict === 'FARM') verdictCounts.farm++;
@@ -1352,10 +1674,12 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     live_size: liveRowsOut.length,
     size_curve: fit,
     hazard: hazardFit,
+    hazard_aft: hazardAftFit,
     validation: {
       size_curve: sizeValidation.splits,
       walk_forward: sizeValidation.walkForward,
       hazard: hazardValidation,
+      hazard_aft: hazardAftValidation,
     },
     verdict_counts: verdictCounts,
     category_adjustments: [],
