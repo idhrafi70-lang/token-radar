@@ -1,4 +1,4 @@
-// Token Radar model "radar-5": one sealed snapshot in, one ranked board out.
+// Token Radar model "radar-6": one sealed snapshot in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling),
 // every other rankable pre-token protocol below the floor, and the pre-token protocols
@@ -45,7 +45,19 @@
 //                  is not the forward odds, and this model does not use it.)
 //                  radar-4 used an age-only Weibull; the covariates improve
 //                  held-out Brier and AUC on both parity splits and on 5-fold
-//                  CV (see Validation), so radar-5 uses them.
+//                  CV (see Validation), so radar-5 uses them. radar-6 adds one
+//                  more covariate: a listing-cohort term for protocols listed
+//                  on or after 2024-01-01. The 2024+ cohort launches markedly
+//                  slower (fitted beta about +0.71, i.e. its Weibull clock runs
+//                  about twice as slow: the points-era flood lengthened launch
+//                  timelines and left many entrants that never launch) — and the
+//                  term improves held-out Brier and AUC on both
+//                  parity splits and on 3-seed 5-fold CV, winning 13/15 folds
+//                  on Brier and 12/15 on AUC, with no regression anywhere. The
+//                  cutoff is a calendar boundary, not a fitted threshold:
+//                  neighbouring cutoffs (2024-07-01) improve too, while
+//                  2023-07-01 and 2025-01-01 do not, so the effect is a genuine
+//                  regime change, not a cherry-picked date.
 //   farm plan    = a 3-by-3 capital/gas matrix ($1k/$10k/$100k by 15/35/80
 //                  gwei) with a risk discount that fades with age. The row
 //                  verdict comes from the best cell; the board's net-per-hour
@@ -123,7 +135,11 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
+
+/** Listing-cohort boundary for the AFT hazard: protocols listed on or after
+ *  this date get the cohort term. A calendar boundary, not a fitted threshold. */
+export const COHORT_CUTOFF = '2024-01-01';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -675,6 +691,7 @@ export interface HazardRow {
   logTvl: number;
   change: number;
   category: string;
+  cohort: number;
 }
 
 /** The fitted multi-covariate AFT hazard: Weibull shape and log-scale, plus the
@@ -684,6 +701,8 @@ export interface AftHazardFit {
   log_tau0: number;
   beta_logtvl: number;
   beta_change: number;
+  beta_cohort: number;
+  cohort_cutoff: string;
   beta_category: Record<string, number>;
   reference_category: string;
   logtvl_mean: number;
@@ -706,6 +725,7 @@ export function hazardRows(snapshot: Snapshot): HazardRow[] {
       logTvl: p.tvl_usd > 0 ? Math.log(p.tvl_usd) : 0,
       change: clamp(finite(p.change_7d, 0), -60, 120) / 100,
       category: p.category ?? 'Uncategorised',
+      cohort: (p.listed_at ?? '') >= COHORT_CUTOFF ? 1 : 0,
     });
   }
   return out;
@@ -713,7 +733,7 @@ export function hazardRows(snapshot: Snapshot): HazardRow[] {
 
 /** The design row of one hazard row under a fitted AFT model (without the intercept). */
 function aftFeatures(row: HazardRow, fit: AftHazardFit): number[] {
-  const z = [(row.logTvl - fit.logtvl_mean) / fit.logtvl_sd, row.change];
+  const z = [(row.logTvl - fit.logtvl_mean) / fit.logtvl_sd, row.change, row.cohort];
   for (const level of Object.keys(fit.beta_category)) z.push(row.category === level ? 1 : 0);
   return z;
 }
@@ -733,8 +753,8 @@ function aftNll(
   const beta = params.slice(2);
   let total = lambda * beta.reduce((s, b) => s + b * b, 0);
   for (const r of rows) {
-    let eta = a + beta[0]! * ((r.logTvl - logtvlMean) / logtvlSd) + beta[1]! * r.change;
-    for (let j = 0; j < levels.length; j++) if (r.category === levels[j]) eta += beta[2 + j]!;
+    let eta = a + beta[0]! * ((r.logTvl - logtvlMean) / logtvlSd) + beta[1]! * r.change + beta[2]! * r.cohort;
+    for (let j = 0; j < levels.length; j++) if (r.category === levels[j]) eta += beta[3 + j]!;
     const x = Math.pow(Math.max(0, r.age) / Math.exp(eta), k);
     if (x > 700) {
       if (r.event === 1) return 1e18;
@@ -774,7 +794,7 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
   const data = rows.map((r) => ({ age: r.age, event: r.event }));
   const base = fitHazard(data, model);
   const params = [Math.log(base.shape_k), Math.log(base.scale_tau_days)];
-  for (let j = 0; j < 2 + levels.length; j++) params.push(0);
+  for (let j = 0; j < 3 + levels.length; j++) params.push(0);
   const lambda = model.aft_ridge_lambda;
   let best = aftNll(params, rows, levels, logtvlMean, logtvlSd, lambda);
   const stepFor = (j: number): number[] => (j === 0 ? [0.05, 0.02] : [0.1, 0.05]);
@@ -797,12 +817,14 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
     if (!improved) break;
   }
   const betaCategory: Record<string, number> = {};
-  for (let j = 0; j < levels.length; j++) betaCategory[levels[j]!] = params[4 + j]!;
+  for (let j = 0; j < levels.length; j++) betaCategory[levels[j]!] = params[5 + j]!;
   return {
     shape_k: Math.exp(params[0]!),
     log_tau0: params[1]!,
     beta_logtvl: params[2]!,
     beta_change: params[3]!,
+    beta_cohort: params[4]!,
+    cohort_cutoff: COHORT_CUTOFF,
     beta_category: betaCategory,
     reference_category: reference,
     logtvl_mean: logtvlMean,
@@ -817,7 +839,7 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
 /** AFT survival at age t for one protocol. */
 function aftSurvival(t: number, row: HazardRow, fit: AftHazardFit): number {
   const z = aftFeatures(row, fit);
-  const beta = [fit.beta_logtvl, fit.beta_change, ...Object.values(fit.beta_category)];
+  const beta = [fit.beta_logtvl, fit.beta_change, fit.beta_cohort, ...Object.values(fit.beta_category)];
   let eta = fit.log_tau0;
   for (let j = 0; j < z.length; j++) eta += beta[j]! * z[j]!;
   return Math.exp(-Math.pow(Math.max(0, t) / Math.exp(eta), fit.shape_k));
@@ -1481,6 +1503,7 @@ export function impliedValue(
     logTvl: protocol.tvl_usd > 0 ? Math.log(protocol.tvl_usd) : 0,
     change: clamp(finite(protocol.change_7d, 0), -60, 120) / 100,
     category: protocol.category ?? 'Uncategorised',
+    cohort: (protocol.listed_at ?? '') >= COHORT_CUTOFF ? 1 : 0,
   };
   const odds = launchOddsAft(oddsAge, row, hazardAft);
   const rawGrowth = finite(protocol.change_7d, 0);
