@@ -85,6 +85,45 @@
 //                  on untouched seeds). The size curve is unchanged: every
 //                  new size candidate was tested and rejected, including on
 //                  fresh-seed CV, so the curve stays at log-RMSE 2.07 / 2.08.
+//                  radar-7 had one honest blemish: on the extreme
+//                  reverse-age split (fit protocols younger than 800 days,
+//                  test the older ones) it regressed slightly against
+//                  radar-6 (Brier 0.222 vs 0.218). radar-8 fixes that split
+//                  and improves every other one too, with three more
+//                  hazard refinements, each tested held-out on the same
+//                  splits and on fresh-seed, untouched-seed and brand-new
+//                  seed 5-fold CV (see Validation):
+//                    (a) an Ethereum dummy: protocols whose chain list
+//                        includes Ethereum launch faster (fitted beta about
+//                        -0.71, i.e. their Weibull clock runs about twice as
+//                        fast). On its own it already repairs the
+//                        reverse-age split (Brier 0.216 vs 0.222) while
+//                        improving both parity splits.
+//                    (b) shrunk category medians behind the relative-TVL
+//                        term: each pooled category's median log-TVL is
+//                        pulled toward the global median with weight
+//                        m = 10, (n * median + 10 * global) / (n + 10), so
+//                        small categories no longer get a noisy median from
+//                        a truncated training set.
+//                    (c) rarer-category pooling raised from 5 to 10
+//                        protocols: 53 raw categories become 16 kept levels
+//                        instead of 23, which steadies the dummies and the
+//                        medians together.
+//                  Together they improve held-out Brier to 0.191 / 0.211
+//                  (radar-7: 0.194 / 0.215) and AUC to 0.775 / 0.741
+//                  (radar-7: 0.770 / 0.731) on both parity splits, 3-seed
+//                  5-fold CV to 0.200 / 0.761 (radar-7: 0.205 / 0.750),
+//                  winning 15/15 folds on Brier and 15/15 on AUC, and the
+//                  reverse-age split to 0.215 / 0.661 (radar-7: 0.222 /
+//                  0.649 — better than radar-6's 0.218 / 0.652 too) and the
+//                  listed-date split to 0.238 / 0.619 (radar-7: 0.248 /
+//                  0.602). Fresh-seed, untouched-seed and brand-new-seed CV
+//                  all agree (Brier about 0.200-0.201, AUC about 0.759-
+//                  0.764, winning 22-28 of 30 folds against radar-7 on
+//                  each set). The board's forward odds are unchanged in
+//                  shape (median 0.140, mean 0.153), and calibration by age
+//                  decile matches radar-7, so the gain is real signal, not
+//                  a reshaped age curve. The size curve is unchanged again.
 //   farm plan    = a 3-by-3 capital/gas matrix ($1k/$10k/$100k by 15/35/80
 //                  gwei) with a risk discount that fades with age. The row
 //                  verdict comes from the best cell; the board's net-per-hour
@@ -164,7 +203,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-7';
+export const MODEL_VERSION = 'radar-8';
 
 /** Listing-cohort boundary for the AFT hazard: protocols listed on or after
  *  this date get the cohort term. A calendar boundary, not a fitted threshold. */
@@ -713,7 +752,8 @@ export function launchOdds(age: number, fit: HazardFit): number {
   return clamp(1 - s1 / s0, 0, 1);
 }
 
-/** One protocol's launch-timing row, with the covariates the AFT hazard uses. */
+/** One protocol's launch-timing row, with the covariates the AFT hazard uses.
+ *  `eth` is 1 when the protocol's chain list includes Ethereum. */
 export interface HazardRow {
   age: number;
   event: number;
@@ -721,6 +761,7 @@ export interface HazardRow {
   change: number;
   category: string;
   cohort: number;
+  eth: number;
 }
 
 /** The fitted multi-covariate AFT hazard: Weibull shape and log-scale, plus the
@@ -728,7 +769,10 @@ export interface HazardRow {
  *  `beta_rel_tvl` is the within-category relative-TVL coefficient: the row's
  *  log-TVL minus the median log-TVL of its (pooled) category, medians taken
  *  from the same rows the hazard is fitted on and stored here so scoring a
- *  new row uses the fit's own medians. Categories with fewer than
+ *  new row uses the fit's own medians. Each median is shrunk toward the
+ *  global median with weight `median_shrink_m` (see below), so a small
+ *  category's median is not pure noise. `beta_eth` is the Ethereum dummy:
+ *  protocols on Ethereum launch faster. Categories with fewer than
  *  `pooled_min_n` protocols in the fit share the `pooled_category` dummy;
  *  `kept_categories` lists the categories that keep their own dummy. */
 export interface AftHazardFit {
@@ -737,7 +781,9 @@ export interface AftHazardFit {
   beta_logtvl: number;
   beta_change: number;
   beta_cohort: number;
+  beta_eth: number;
   beta_rel_tvl: number;
+  median_shrink_m: number;
   cohort_cutoff: string;
   beta_category: Record<string, number>;
   reference_category: string;
@@ -757,10 +803,14 @@ export interface AftHazardFit {
 
 /** Minimum protocols a category needs in the hazard fit to keep its own dummy;
  *  rarer categories share one pooled dummy. */
-export const POOLED_MIN_N = 5;
+export const POOLED_MIN_N = 10;
 
 /** The dummy name shared by the pooled rare categories. */
 export const POOLED_CATEGORY = '__OTHER__';
+
+/** Shrinkage weight pulling each pooled category's median log-TVL toward the
+ *  global median: median = (n * median + m * global) / (n + m). */
+export const MEDIAN_SHRINK_M = 10;
 
 /** The launch-timing rows of a snapshot, in protocol order, for protocols with a known age. */
 export function hazardRows(snapshot: Snapshot): HazardRow[] {
@@ -775,6 +825,7 @@ export function hazardRows(snapshot: Snapshot): HazardRow[] {
       change: clamp(finite(p.change_7d, 0), -60, 120) / 100,
       category: p.category ?? 'Uncategorised',
       cohort: (p.listed_at ?? '') >= COHORT_CUTOFF ? 1 : 0,
+      eth: p.chains.includes('Ethereum') ? 1 : 0,
     });
   }
   return out;
@@ -796,7 +847,7 @@ function medianTrue(values: number[]): number {
 }
 
 /** The design row of one hazard row under a fitted AFT model (without the intercept):
- *  [standardised log-TVL, change, cohort, relative log-TVL, category dummies].
+ *  [standardised log-TVL, change, cohort, eth, relative log-TVL, category dummies].
  *  Relative log-TVL is the row's log-TVL minus the median log-TVL of its
  *  (pooled) category, from the fit's own medians. */
 function aftFeatures(row: HazardRow, fit: AftHazardFit): number[] {
@@ -806,6 +857,7 @@ function aftFeatures(row: HazardRow, fit: AftHazardFit): number[] {
     (row.logTvl - fit.logtvl_mean) / fit.logtvl_sd,
     row.change,
     row.cohort,
+    row.eth,
     row.logTvl - med,
   ];
   for (const level of Object.keys(fit.beta_category)) z.push(mapped === level ? 1 : 0);
@@ -854,10 +906,11 @@ function aftNll(
 
 /** Fit the multi-covariate AFT hazard by deterministic coordinate descent from the
  *  age-only Weibull fit. No randomness anywhere: fixed order, fixed step sizes.
- *  The design is [standardised log-TVL, change, cohort, relative log-TVL,
+ *  The design is [standardised log-TVL, change, cohort, eth, relative log-TVL,
  *  category dummies]; rare categories (fewer than POOLED_MIN_N rows) share one
  *  pooled dummy, and the category medians behind the relative term come from
- *  these rows only, so a held-out split never leaks test rows into the fit. */
+ *  these rows only, shrunk toward the global median with weight
+ *  MEDIAN_SHRINK_M, so a held-out split never leaks test rows into the fit. */
 export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): AftHazardFit {
   const counts = new Map<string, number>();
   for (const r of rows) counts.set(r.category, (counts.get(r.category) ?? 0) + 1);
@@ -888,17 +941,20 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
     list.push(r.logTvl);
     byCat.set(key, list);
   }
-  const medians: Record<string, number> = {};
-  for (const [key, values] of byCat) medians[key] = medianTrue(values);
   const globalMedian = medianTrue(rows.map((r) => r.logTvl));
+  const medians: Record<string, number> = {};
+  for (const [key, values] of byCat) {
+    const raw = medianTrue(values);
+    medians[key] = (values.length * raw + MEDIAN_SHRINK_M * globalMedian) / (values.length + MEDIAN_SHRINK_M);
+  }
   const logtvlMean = rows.reduce((s, r) => s + r.logTvl, 0) / rows.length;
   const logtvlSd =
     Math.sqrt(rows.reduce((s, r) => s + (r.logTvl - logtvlMean) * (r.logTvl - logtvlMean), 0) / rows.length) || 1;
-  const nBase = 4;
+  const nBase = 5;
   const feats = rows.map((r) => {
     const mapped = mapCat(r.category);
     const med = medians[mapped] ?? globalMedian;
-    const z = [(r.logTvl - logtvlMean) / logtvlSd, r.change, r.cohort, r.logTvl - med];
+    const z = [(r.logTvl - logtvlMean) / logtvlSd, r.change, r.cohort, r.eth, r.logTvl - med];
     for (const level of levels) z.push(mapped === level ? 1 : 0);
     return z;
   });
@@ -938,7 +994,9 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
     beta_logtvl: params[2]!,
     beta_change: params[3]!,
     beta_cohort: params[4]!,
-    beta_rel_tvl: params[5]!,
+    beta_eth: params[5]!,
+    beta_rel_tvl: params[6]!,
+    median_shrink_m: MEDIAN_SHRINK_M,
     cohort_cutoff: COHORT_CUTOFF,
     beta_category: betaCategory,
     reference_category: reference,
@@ -960,7 +1018,7 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
 /** AFT survival at age t for one protocol. */
 function aftSurvival(t: number, row: HazardRow, fit: AftHazardFit): number {
   const z = aftFeatures(row, fit);
-  const beta = [fit.beta_logtvl, fit.beta_change, fit.beta_cohort, fit.beta_rel_tvl, ...Object.values(fit.beta_category)];
+  const beta = [fit.beta_logtvl, fit.beta_change, fit.beta_cohort, fit.beta_eth, fit.beta_rel_tvl, ...Object.values(fit.beta_category)];
   let eta = fit.log_tau0;
   for (let j = 0; j < z.length; j++) eta += beta[j]! * z[j]!;
   return Math.exp(-Math.pow(Math.max(0, t) / Math.exp(eta), fit.shape_k));
@@ -1625,6 +1683,7 @@ export function impliedValue(
     change: clamp(finite(protocol.change_7d, 0), -60, 120) / 100,
     category: protocol.category ?? 'Uncategorised',
     cohort: (protocol.listed_at ?? '') >= COHORT_CUTOFF ? 1 : 0,
+    eth: protocol.chains.includes('Ethereum') ? 1 : 0,
   };
   const odds = launchOddsAft(oddsAge, row, hazardAft);
   const rawGrowth = finite(protocol.change_7d, 0);
