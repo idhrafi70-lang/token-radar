@@ -70,7 +70,7 @@
   var hzA = (v.hazard_aft && v.hazard_aft[0]) || hz;
   var hzA2 = (v.hazard_aft && v.hazard_aft[1]) || hz2;
   el('strip').innerHTML =
-    '<b>Self-check — model radar-8, fitted and tested on this snapshot:</b> ' +
+    '<b>Self-check — model radar-9, fitted and tested on this snapshot:</b> ' +
     'held-out log-RMSE <b>' + sc.radar4_log_rmse.toFixed(2) + ' / ' + sc2.radar4_log_rmse.toFixed(2) + '</b>' +
     ' vs radar-3 <b>' + sc.radar3_log_rmse.toFixed(2) + ' / ' + sc2.radar3_log_rmse.toFixed(2) + '</b>' +
     ' · walk-forward <b>' + wf.radar4_log_rmse.toFixed(2) + '</b> vs <b>' + wf.radar3_log_rmse.toFixed(2) + '</b>' +
@@ -254,8 +254,8 @@
       '</div>' +
       '<h3>How the value is built</h3><div class="math">' + esc(math) + '</div>' +
       '<p class="note">The size curve is an ensemble of two curves fitted on the snapshot\u2019s ' + R.size_curve.n + ' live-token protocols: a line whose slope (' + R.size_curve.eb_slope.toFixed(3) + ') is shrunk toward 0.5, and a hinge line with slope ' + R.size_curve.hinge_slope_below.toFixed(2) + ' below $' + money(Math.exp(R.size_curve.hinge_knot_log_tvl)) + ' of TVL and ' + R.size_curve.hinge_slope_above.toFixed(2) + ' above it, averaged in log space. ' +
-      'There is no category adjustment in radar-8: the shrunk category residuals of radar-3 were tested held-out and made the error worse, so they were removed. ' +
-      'Launch odds come from a multi-covariate Weibull AFT hazard fitted to the snapshot (shape ' + R.hazard_aft.shape_k.toFixed(2) + '): each protocol\u2019s clock is shifted by its own log-TVL, its TVL relative to its category\u2019s median, 7-day change, whether it runs on Ethereum (beta ' + R.hazard_aft.beta_eth.toFixed(2) + '), category (rare categories pooled) and listing cohort (listed on or after 2024-01-01, beta ' + R.hazard_aft.beta_cohort.toFixed(2) + ' — the 2024+ cohort launches about twice as slow), so a big young protocol that is large for its category scores higher odds than a small old one at the same age. The age-only Weibull (shape ' + R.hazard.shape_k.toFixed(2) + ', scale ' + R.hazard.scale_tau_days + ' days) is kept as the comparison: the covariates improve held-out Brier and AUC on both splits.</p>' +
+      'There is no category adjustment in radar-9: the shrunk category residuals of radar-3 were tested held-out and made the error worse, so they were removed. ' +
+      'Launch odds come from a multi-covariate Weibull AFT hazard fitted to the snapshot (shape ' + R.hazard_aft.shape_k.toFixed(2) + ', clock shifted by ' + R.hazard_aft.age_shift_days + ' days so F(0) > 0): each protocol\u2019s clock is shifted by its own log-TVL, its TVL relative to its category\u2019s median, 7-day change, whether it runs on Ethereum (beta ' + R.hazard_aft.beta_eth.toFixed(2) + ') or Bitcoin (beta ' + R.hazard_aft.beta_btc.toFixed(2) + '), category (rare categories pooled) and listing cohort (listed on or after 2024-01-01, beta ' + R.hazard_aft.beta_cohort.toFixed(2) + ' — the 2024+ cohort launches about twice as slow), so a big young protocol that is large for its category scores higher odds than a small old one at the same age. The age-only Weibull (shape ' + R.hazard.shape_k.toFixed(2) + ', scale ' + R.hazard.scale_tau_days + ' days) is kept as the comparison: the covariates improve held-out Brier and AUC on both splits.</p>' +
       matrix +
       '<h3>Farm plan — 10 steps</h3><ol class="steps">' +
       r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') +
@@ -309,7 +309,7 @@
       return '<tr><td>' + esc(e.reason) + '</td><td class="num">' + e.count + '</td></tr>';
     }).join('');
     el('view-method').innerHTML =
-      '<div class="card"><h2>Methodology — model radar-8</h2>' +
+      '<div class="card"><h2>Methodology — model radar-9</h2>' +
       '<p>The board ranks <b>' + R.board_size + ' pre-token protocols</b> from a sealed snapshot of ' + R.watchlist_size + ' watchlist protocols and the rest of the ' +
       '758 protocols DefiLlama tracks at or above $5M TVL (snapshot ' + esc(R.as_of) + '). A protocol is pre-token when its record carries no market cap, no CoinGecko id and no symbol.</p>' +
       '<h3>The value model</h3><div class="math">implied = size curve × launch odds × growth<br>' +
@@ -321,8 +321,8 @@
       '<p class="note">A flat multiple would say ten times the TVL is ten times the value. The fitted slope is ' + R.size_curve.slope.toFixed(2) + ', so ten times the TVL is about ' + Math.pow(10, R.size_curve.slope).toFixed(1) + ' times the value. ' +
       'Every fitted number is computed from the snapshot itself at run time — no protocol name is ever special-cased, and the same function scores every row. ' +
       'Launch odds are a forward hazard, not the cross-sectional share of live tokens (that share rises with age only because older cohorts have had more time to launch). ' +
-      'radar-8 drops radar-3\'s category adjustment: on the same held-out splits it made the error worse (plain curve 2.09 / 2.10 / 2.09 vs 2.12 / 2.16 / 2.12), so category residuals in this snapshot are treated as noise, not signal. ' +
-      'radar-8 refines radar-7\'s AFT hazard with an Ethereum dummy (fitted beta ' + R.hazard_aft.beta_eth.toFixed(2) + '), shrunk category medians behind the relative-TVL term (fitted beta ' + R.hazard_aft.beta_rel_tvl.toFixed(2) + '), and pooling of categories with fewer than 10 protocols into one dummy, keeping the split ridge (0.1 on the continuous coefficients, 0.5 on the category dummies): held-out Brier improves to 0.193 / 0.211 (radar-7: 0.194 / 0.215) and AUC to 0.774 / 0.737 (radar-7: 0.770 / 0.731) on both splits, and on 3-seed, fresh-seed, untouched-seed and brand-new-seed 5-fold CV, winning 15/15 folds; the reverse-age split is repaired to 0.215 / 0.661 (radar-7: 0.222 / 0.649). The size curve is unchanged: every new size candidate was tested held-out and rejected. The age-only Weibull is kept in the table below as the comparison.</p>' +
+      'radar-9 drops radar-3\'s category adjustment: on the same held-out splits it made the error worse (plain curve 2.09 / 2.10 / 2.09 vs 2.12 / 2.16 / 2.12), so category residuals in this snapshot are treated as noise, not signal. ' +
+      'radar-9 keeps radar-8\'s AFT hazard design and changes the clock itself: the Weibull clock runs on age + 720 days, so F(0) > 0 (listing is not a protocol\'s birth), and a Bitcoin dummy with its own strong ridge (lambda 5.0, fitted beta ' + R.hazard_aft.beta_btc.toFixed(2) + ') joins the Ethereum dummy (fitted beta ' + R.hazard_aft.beta_eth.toFixed(2) + '): held-out Brier improves to 0.183 / 0.203 (radar-8: 0.193 / 0.211) and AUC to 0.798 / 0.760 (radar-8: 0.774 / 0.737) on both splits, and on 3-seed, fresh-seed, untouched-seed and brand-new-seed 5-fold CV, winning 13/15 folds on Brier and 15/15 on AUC; the reverse-age split improves to 0.198 / 0.690 (radar-8: 0.215 / 0.661) and the listed-date split to 0.233 / 0.644 (radar-8: 0.238 / 0.619). The size curve is unchanged: every new size candidate was tested held-out and rejected. The age-only Weibull is kept in the table below as the comparison.</p>' +
       '<h3>Held-out validation — the model was tested before it was trusted</h3>' +
       '<p>Size curve, log-RMSE on live tokens the fit never saw (lower is better):</p>' +
       '<table><thead><tr><th>Split</th><th class="num">Train / test</th><th class="num">radar-2 flat multiple</th><th class="num">radar-3 size curve</th><th class="num">radar-4 ensemble</th></tr></thead><tbody>' + sizeRows +

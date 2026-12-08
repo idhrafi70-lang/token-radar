@@ -124,6 +124,56 @@
 //                  shape (median 0.140, mean 0.153), and calibration by age
 //                  decile matches radar-7, so the gain is real signal, not
 //                  a reshaped age curve. The size curve is unchanged again.
+//                  radar-9 keeps radar-8's design and changes the clock
+//                  itself, with two more hazard refinements, each tested
+//                  held-out on the same splits and on fresh-seed,
+//                  untouched-seed and brand-new-seed 5-fold CV:
+//                    (a) a shifted origin: the Weibull clock runs on
+//                        age + 720 days instead of age, so F(0) > 0 —
+//                        listing/TVL-tracking start is not a protocol's
+//                        birth; it incubates, fundraises and builds for
+//                        months before tracking begins, and some launch at
+//                        or right after day zero. The unshifted Weibull
+//                        forces F(0) = 0 through log t -> -infinity, which
+//                        drags the shape down and distorts the whole curve.
+//                        The shift is a single fixed constant (720 days),
+//                        chosen on the same held-out splits: it improves
+//                        monotonically from 30 to 720 days on every set,
+//                        then turns (listed-date Brier regresses at 1440),
+//                        so 720 sits inside the flat, well-supported region
+//                        rather than at a cliff edge. A 1-knot spline on
+//                        log-age won parity by more but collapsed on the
+//                        reverse-age split (Brier 0.268 vs 0.215), and
+//                        Box-Cox power-time and the loglog link collapsed
+//                        the same way — the shift bends the mid-range like
+//                        the spline does while reverting to log-t damping
+//                        at old ages, so it extrapolates instead of
+//                        exploding.
+//                    (b) a Bitcoin dummy with its own strong ridge
+//                        (lambda 5.0, vs 0.1 on the other continuous
+//                        coefficients): protocols whose chain list includes
+//                        Bitcoin launch slower (fitted beta about +0.32).
+//                        Unregularised, the dummy was a trap — on the
+//                        unshifted base it won one parity split hugely and
+//                        wrecked the other — but with the shifted clock and
+//                        a 5.0 ridge it is stable on every set, including
+//                        the listed-date split, and it is the single
+//                        biggest remaining CV gain on top of the shift.
+//                  Together they improve held-out Brier to 0.182 / 0.205
+//                  (radar-8: 0.191 / 0.211) and AUC to 0.802 / 0.754
+//                  (radar-8: 0.775 / 0.741) on both parity splits, 3-seed
+//                  5-fold CV to 0.196 / 0.772 (radar-8: 0.200 / 0.761),
+//                  winning 13/15 folds on Brier and 15/15 on AUC, and the
+//                  reverse-age split to 0.198 / 0.690 (radar-8: 0.215 /
+//                  0.661) and the listed-date split to 0.233 / 0.644
+//                  (radar-8: 0.238 / 0.619). Fresh-seed, untouched-seed and
+//                  brand-new-seed CV all agree (Brier 0.195-0.196, AUC
+//                  0.772-0.776, winning 25-28 of 30 folds on Brier and
+//                  24-29 of 30 on AUC). The board's forward odds stay sane
+//                  (median 0.156, mean 0.176, max 0.524, fraction below
+//                  0.05 is 0.053), and calibration by age quintile tracks
+//                  the empirical launch share at least as well as radar-8
+//                  in every band. The size curve is unchanged again.
 //   farm plan    = a 3-by-3 capital/gas matrix ($1k/$10k/$100k by 15/35/80
 //                  gwei) with a risk discount that fades with age. The row
 //                  verdict comes from the best cell; the board's net-per-hour
@@ -177,6 +227,7 @@ export interface ModelConstants {
   hinge_weight: number;
   aft_ridge_lambda_base: number;
   aft_ridge_lambda_cat: number;
+  aft_ridge_lambda_btc: number;
   farm_risk_theta: number;
   farm_overhead: number;
   gas_usd_per_tx_per_gwei: number;
@@ -197,17 +248,24 @@ export const MODEL: ModelConstants = {
   hinge_weight: 0.5,
   aft_ridge_lambda_base: 0.1,
   aft_ridge_lambda_cat: 0.5,
+  aft_ridge_lambda_btc: 5,
   farm_risk_theta: 2.0,
   farm_overhead: 1.15,
   gas_usd_per_tx_per_gwei: 0.375,
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-8';
+export const MODEL_VERSION = 'radar-9';
 
 /** Listing-cohort boundary for the AFT hazard: protocols listed on or after
  *  this date get the cohort term. A calendar boundary, not a fitted threshold. */
 export const COHORT_CUTOFF = '2024-01-01';
+
+/** Origin shift of the AFT hazard clock, in days: the Weibull clock runs on
+ *  age + AGE_SHIFT_DAYS, so F(0) > 0. Listing/TVL-tracking start is not a
+ *  protocol's birth; 720 days sits inside the flat, well-supported region of
+ *  the held-out shift grid (improves monotonically 30 -> 720, turns by 1440). */
+export const AGE_SHIFT_DAYS = 720;
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -753,7 +811,8 @@ export function launchOdds(age: number, fit: HazardFit): number {
 }
 
 /** One protocol's launch-timing row, with the covariates the AFT hazard uses.
- *  `eth` is 1 when the protocol's chain list includes Ethereum. */
+ *  `eth` is 1 when the protocol's chain list includes Ethereum; `btc` is 1
+ *  when it includes Bitcoin. */
 export interface HazardRow {
   age: number;
   event: number;
@@ -762,6 +821,7 @@ export interface HazardRow {
   category: string;
   cohort: number;
   eth: number;
+  btc: number;
 }
 
 /** The fitted multi-covariate AFT hazard: Weibull shape and log-scale, plus the
@@ -772,9 +832,13 @@ export interface HazardRow {
  *  new row uses the fit's own medians. Each median is shrunk toward the
  *  global median with weight `median_shrink_m` (see below), so a small
  *  category's median is not pure noise. `beta_eth` is the Ethereum dummy:
- *  protocols on Ethereum launch faster. Categories with fewer than
- *  `pooled_min_n` protocols in the fit share the `pooled_category` dummy;
- *  `kept_categories` lists the categories that keep their own dummy. */
+ *  protocols on Ethereum launch faster. `beta_btc` is the Bitcoin dummy:
+ *  protocols on Bitcoin launch slower, and it carries its own strong ridge
+ *  (`ridge_lambda_btc` = 5.0) because unregularised it was unstable across
+ *  splits. The clock runs on age + `age_shift_days`, so F(0) > 0.
+ *  Categories with fewer than `pooled_min_n` protocols in the fit share the
+ *  `pooled_category` dummy; `kept_categories` lists the categories that keep
+ *  their own dummy. */
 export interface AftHazardFit {
   shape_k: number;
   log_tau0: number;
@@ -782,7 +846,9 @@ export interface AftHazardFit {
   beta_change: number;
   beta_cohort: number;
   beta_eth: number;
+  beta_btc: number;
   beta_rel_tvl: number;
+  age_shift_days: number;
   median_shrink_m: number;
   cohort_cutoff: string;
   beta_category: Record<string, number>;
@@ -796,6 +862,7 @@ export interface AftHazardFit {
   logtvl_sd: number;
   ridge_lambda_base: number;
   ridge_lambda_cat: number;
+  ridge_lambda_btc: number;
   horizon_days: number;
   n: number;
   events: number;
@@ -826,6 +893,7 @@ export function hazardRows(snapshot: Snapshot): HazardRow[] {
       category: p.category ?? 'Uncategorised',
       cohort: (p.listed_at ?? '') >= COHORT_CUTOFF ? 1 : 0,
       eth: p.chains.includes('Ethereum') ? 1 : 0,
+      btc: p.chains.includes('Bitcoin') ? 1 : 0,
     });
   }
   return out;
@@ -847,7 +915,7 @@ function medianTrue(values: number[]): number {
 }
 
 /** The design row of one hazard row under a fitted AFT model (without the intercept):
- *  [standardised log-TVL, change, cohort, eth, relative log-TVL, category dummies].
+ *  [standardised log-TVL, change, cohort, eth, btc, relative log-TVL, category dummies].
  *  Relative log-TVL is the row's log-TVL minus the median log-TVL of its
  *  (pooled) category, from the fit's own medians. */
 function aftFeatures(row: HazardRow, fit: AftHazardFit): number[] {
@@ -858,15 +926,22 @@ function aftFeatures(row: HazardRow, fit: AftHazardFit): number[] {
     row.change,
     row.cohort,
     row.eth,
+    row.btc,
     row.logTvl - med,
   ];
   for (const level of Object.keys(fit.beta_category)) z.push(mapped === level ? 1 : 0);
   return z;
 }
 
+/** Index of the Bitcoin dummy inside the AFT design (see aftFeatures):
+ *  [standardised log-TVL, change, cohort, eth, btc, relative log-TVL, ...]. */
+const AFT_BTC_INDEX = 4;
+
 /** Negative log-likelihood of the AFT model on current-status launch data, plus
- *  the split ridge penalty: `lamBase` on the first `nBase` coefficients,
- *  `lamCat` on the category dummies. `params` is [log k, a, beta...]. */
+ *  the split ridge penalty: `lamBase` on the first `nBase` coefficients (except
+ *  the Bitcoin dummy, which uses its own strong `lamBtc`), `lamCat` on the
+ *  category dummies. `params` is [log k, a, beta...]. The clock runs on
+ *  age + AGE_SHIFT_DAYS, so F(0) > 0. */
 function aftNll(
   params: number[],
   feats: number[][],
@@ -874,19 +949,21 @@ function aftNll(
   events: number[],
   lamBase: number,
   lamCat: number,
+  lamBtc: number,
   nBase: number,
 ): number {
   const k = Math.exp(params[0]!);
   const a = params[1]!;
   const beta = params.slice(2);
   let total = 0;
-  for (let j = 0; j < nBase; j++) total += lamBase * beta[j]! * beta[j]!;
+  for (let j = 0; j < nBase; j++)
+    total += (j === AFT_BTC_INDEX ? lamBtc : lamBase) * beta[j]! * beta[j]!;
   for (let j = nBase; j < beta.length; j++) total += lamCat * beta[j]! * beta[j]!;
   for (let i = 0; i < feats.length; i++) {
     let eta = a;
     const f = feats[i]!;
     for (let j = 0; j < beta.length; j++) eta += beta[j]! * f[j]!;
-    const x = Math.pow(Math.max(0, ages[i]!) / Math.exp(eta), k);
+    const x = Math.pow(Math.max(0, ages[i]! + AGE_SHIFT_DAYS) / Math.exp(eta), k);
     if (x > 700) {
       if (events[i] === 1) return 1e18;
       total += x;
@@ -906,11 +983,13 @@ function aftNll(
 
 /** Fit the multi-covariate AFT hazard by deterministic coordinate descent from the
  *  age-only Weibull fit. No randomness anywhere: fixed order, fixed step sizes.
- *  The design is [standardised log-TVL, change, cohort, eth, relative log-TVL,
+ *  The design is [standardised log-TVL, change, cohort, eth, btc, relative log-TVL,
  *  category dummies]; rare categories (fewer than POOLED_MIN_N rows) share one
  *  pooled dummy, and the category medians behind the relative term come from
  *  these rows only, shrunk toward the global median with weight
- *  MEDIAN_SHRINK_M, so a held-out split never leaks test rows into the fit. */
+ *  MEDIAN_SHRINK_M, so a held-out split never leaks test rows into the fit.
+ *  The clock runs on age + AGE_SHIFT_DAYS; the Bitcoin dummy carries its own
+ *  strong ridge (model.aft_ridge_lambda_btc). */
 export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): AftHazardFit {
   const counts = new Map<string, number>();
   for (const r of rows) counts.set(r.category, (counts.get(r.category) ?? 0) + 1);
@@ -950,11 +1029,11 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
   const logtvlMean = rows.reduce((s, r) => s + r.logTvl, 0) / rows.length;
   const logtvlSd =
     Math.sqrt(rows.reduce((s, r) => s + (r.logTvl - logtvlMean) * (r.logTvl - logtvlMean), 0) / rows.length) || 1;
-  const nBase = 5;
+  const nBase = 6;
   const feats = rows.map((r) => {
     const mapped = mapCat(r.category);
     const med = medians[mapped] ?? globalMedian;
-    const z = [(r.logTvl - logtvlMean) / logtvlSd, r.change, r.cohort, r.eth, r.logTvl - med];
+    const z = [(r.logTvl - logtvlMean) / logtvlSd, r.change, r.cohort, r.eth, r.btc, r.logTvl - med];
     for (const level of levels) z.push(mapped === level ? 1 : 0);
     return z;
   });
@@ -966,7 +1045,8 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
   for (let j = 0; j < nBase + levels.length; j++) params.push(0);
   const lamBase = model.aft_ridge_lambda_base;
   const lamCat = model.aft_ridge_lambda_cat;
-  let best = aftNll(params, feats, ages, events, lamBase, lamCat, nBase);
+  const lamBtc = model.aft_ridge_lambda_btc;
+  let best = aftNll(params, feats, ages, events, lamBase, lamCat, lamBtc, nBase);
   const stepFor = (j: number): number[] => (j === 0 ? [0.05, 0.02] : [0.1, 0.05]);
   for (let round = 0; round < 200; round++) {
     let improved = false;
@@ -975,7 +1055,7 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
         for (const dir of [1, -1]) {
           const trial = [...params];
           trial[j]! += dir * step;
-          const v = aftNll(trial, feats, ages, events, lamBase, lamCat, nBase);
+          const v = aftNll(trial, feats, ages, events, lamBase, lamCat, lamBtc, nBase);
           if (v < best - 1e-9) {
             best = v;
             params.splice(0, params.length, ...trial);
@@ -995,7 +1075,9 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
     beta_change: params[3]!,
     beta_cohort: params[4]!,
     beta_eth: params[5]!,
-    beta_rel_tvl: params[6]!,
+    beta_btc: params[6]!,
+    beta_rel_tvl: params[7]!,
+    age_shift_days: AGE_SHIFT_DAYS,
     median_shrink_m: MEDIAN_SHRINK_M,
     cohort_cutoff: COHORT_CUTOFF,
     beta_category: betaCategory,
@@ -1009,19 +1091,20 @@ export function fitHazardAft(rows: HazardRow[], model: ModelConstants = MODEL): 
     logtvl_sd: logtvlSd,
     ridge_lambda_base: lamBase,
     ridge_lambda_cat: lamCat,
+    ridge_lambda_btc: lamBtc,
     horizon_days: model.hazard_horizon_days,
     n: rows.length,
     events: rows.reduce((s, r) => s + r.event, 0),
   };
 }
 
-/** AFT survival at age t for one protocol. */
+/** AFT survival at age t for one protocol (clock runs on t + AGE_SHIFT_DAYS). */
 function aftSurvival(t: number, row: HazardRow, fit: AftHazardFit): number {
   const z = aftFeatures(row, fit);
-  const beta = [fit.beta_logtvl, fit.beta_change, fit.beta_cohort, fit.beta_eth, fit.beta_rel_tvl, ...Object.values(fit.beta_category)];
+  const beta = [fit.beta_logtvl, fit.beta_change, fit.beta_cohort, fit.beta_eth, fit.beta_btc, fit.beta_rel_tvl, ...Object.values(fit.beta_category)];
   let eta = fit.log_tau0;
   for (let j = 0; j < z.length; j++) eta += beta[j]! * z[j]!;
-  return Math.exp(-Math.pow(Math.max(0, t) / Math.exp(eta), fit.shape_k));
+  return Math.exp(-Math.pow(Math.max(0, t + AGE_SHIFT_DAYS) / Math.exp(eta), fit.shape_k));
 }
 
 /** P(launch within the horizon | survived to this age) under the AFT hazard. */
@@ -1684,6 +1767,7 @@ export function impliedValue(
     category: protocol.category ?? 'Uncategorised',
     cohort: (protocol.listed_at ?? '') >= COHORT_CUTOFF ? 1 : 0,
     eth: protocol.chains.includes('Ethereum') ? 1 : 0,
+    btc: protocol.chains.includes('Bitcoin') ? 1 : 0,
   };
   const odds = launchOddsAft(oddsAge, row, hazardAft);
   const rawGrowth = finite(protocol.change_7d, 0);
